@@ -1252,8 +1252,9 @@ async def _ensure_osm_oauth_application(session: AsyncSession) -> int | None:
 
 # @test: A new caller's users row gets a display name from the token's name claim, never the email, via choose_osm_display_name
 # @test: A caller whose display name is their own email address gets it replaced, after the token is committed
-# @test: A caller whose display name is not their email is left alone
-# @test: A failure while replacing an email display name is logged and rolled back without undoing the mirrored token
+# @test: A caller whose display name is their own "TDEI user <id>" fallback gets their name once the token carries a usable one, and no UPDATE runs while it still doesn't
+# @test: A caller whose display name is neither their email nor their own fallback (including another user's fallback) is left alone
+# @test: A failure while replacing a placeholder display name is logged and rolled back without undoing the mirrored token
 async def _bridge_token_to_osm(
     session: AsyncSession,
     *,
@@ -1277,7 +1278,8 @@ async def _bridge_token_to_osm(
     row's display name comes from it (``choose_osm_display_name``), as the
     frontend's provisioning does. It used to come from ``preferred_username``,
     which in TDEI is the email address, so users who never signed in to the
-    website have their email as their public display name; this replaces it.
+    website have their email as their public display name; this replaces it,
+    and likewise a "TDEI user <id>" fallback once the name is usable.
 
     No-op unless ``WS_OSM_TOKEN_BRIDGE_ENABLED``. Best-effort: a failure here
     must not break token validation -- the ``/api/v1`` routes keep working; only
@@ -1342,25 +1344,41 @@ async def _bridge_token_to_osm(
         await session.rollback()
         return
 
-    await _replace_email_display_name(session, auth_uid=str(user_uuid), name=name)
+    await _replace_placeholder_display_name(session, auth_uid=str(user_uuid), name=name)
 
 
-async def _replace_email_display_name(
+# A display name standing in for a real one: the user's own email (written by
+# older code), or their own "TDEI user <id>" fallback (no usable name when the
+# row was named, or renamed from an email by migration fa999ee63d39).
+_PLACEHOLDER_DISPLAY_NAME_SQL = (
+    "(lower(display_name) = lower(email) "
+    "OR display_name IN (:short_fallback, :full_fallback))"
+)
+
+
+async def _replace_placeholder_display_name(
     session: AsyncSession, *, auth_uid: str, name: str | None
 ) -> None:
-    """Give a user whose OSM display name is their own email address a real
-    one. Only that case is touched, so a name set any other way (e.g. by the
-    frontend's provisioning) is kept. Runs after the token is committed and
-    never raises, so it can't stand in the way of OSM authentication."""
+    """Give a user whose OSM display name is a placeholder (their own email
+    address or "TDEI user <id>" fallback) a real one. Only those are touched,
+    so a name set any other way (e.g. by the frontend's provisioning) is kept.
+    Runs after the token is committed and never raises, so it can't stand in
+    the way of OSM authentication."""
+    short_fallback, full_fallback = _osm_display_name_candidates(None, auth_uid)
+    params = {
+        "auth_uid": auth_uid,
+        "short_fallback": short_fallback,
+        "full_fallback": full_fallback,
+    }
     try:
         row = (
             await session.execute(
                 text(
-                    "SELECT 1 FROM public.users "
+                    "SELECT display_name FROM public.users "
                     "WHERE auth_provider = 'TDEI' AND auth_uid = :auth_uid "
-                    "AND lower(display_name) = lower(email)"
+                    f"AND {_PLACEHOLDER_DISPLAY_NAME_SQL}"
                 ),
-                {"auth_uid": auth_uid},
+                params,
             )
         ).first()
         if row is None:
@@ -1368,19 +1386,22 @@ async def _replace_email_display_name(
         display_name = await choose_osm_display_name(
             session, name=name, auth_uid=auth_uid
         )
+        # Still no usable name: the fallback is what it already has.
+        if display_name == row[0]:
+            return
         await session.execute(
             text(
                 "UPDATE public.users SET display_name = :display_name "
                 "WHERE auth_provider = 'TDEI' AND auth_uid = :auth_uid "
-                "AND lower(display_name) = lower(email)"
+                f"AND {_PLACEHOLDER_DISPLAY_NAME_SQL}"
             ),
-            {"display_name": display_name, "auth_uid": auth_uid},
+            {**params, "display_name": display_name},
         )
         await session.commit()
-        logger.info("Replaced the email display name of OSM user %s", auth_uid)
+        logger.info("Replaced the placeholder display name of OSM user %s", auth_uid)
     except Exception as e:
         logger.warning(
-            "Failed to replace the email display name of OSM user %s: %s",
+            "Failed to replace the placeholder display name of OSM user %s: %s",
             auth_uid,
             e,
         )
