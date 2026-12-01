@@ -28,8 +28,9 @@ class RecordingSession:
     lookups: ``users`` (system vs caller, by auth_uid) and ``oauth_applications``.
 
     It also answers whether a display name is taken (``taken_names``, compared
-    case-insensitively) and whether the caller's display name is their email
-    (``email_display_name``), and raises on SQL containing ``fail_on``."""
+    case-insensitively) and, when the caller's display name is a placeholder
+    (their email or "TDEI user <id>" fallback), what it is
+    (``placeholder_display_name``), and raises on SQL containing ``fail_on``."""
 
     def __init__(
         self,
@@ -37,7 +38,7 @@ class RecordingSession:
         caller_user_id=42,
         app_id=7,
         taken_names=(),
-        email_display_name=False,
+        placeholder_display_name=None,
         fail_on=None,
     ):
         self.calls: list[tuple[str, dict]] = []
@@ -47,7 +48,7 @@ class RecordingSession:
         self._caller_user_id = caller_user_id
         self._app_id = app_id
         self._taken_names = {n.lower() for n in taken_names}
-        self._email_display_name = email_display_name
+        self._placeholder_display_name = placeholder_display_name
         self._fail_on = fail_on
 
     async def execute(self, statement, params=None):
@@ -67,7 +68,8 @@ class RecordingSession:
         if "NORMALIZE(display_name, NFKC)" in sql:
             return _R([(1,)] if params["name"].lower() in self._taken_names else [])
         if "lower(display_name) = lower(email)" in sql and sql.startswith("SELECT"):
-            return _R([(1,)] if self._email_display_name else [])
+            placeholder = self._placeholder_display_name
+            return _R([(placeholder,)] if placeholder else [])
         if "SELECT id FROM public.users" in sql:
             if params.get("auth_uid") == settings.WS_OSM_SYSTEM_USER_AUTH_UID:
                 return _R([(self._system_user_id,)])
@@ -350,7 +352,7 @@ async def test_bridge_never_names_a_new_user_after_their_email(monkeypatch):
 async def test_bridge_replaces_an_email_display_name_after_the_token(monkeypatch):
     monkeypatch.setattr(settings, "WS_OSM_TOKEN_BRIDGE_ENABLED", True)
     uid = uuid4()
-    session = RecordingSession(email_display_name=True)
+    session = RecordingSession(placeholder_display_name="alice@example.com")
 
     await _bridge(session, uid, "Alice Example")
 
@@ -358,7 +360,8 @@ async def test_bridge_replaces_an_email_display_name_after_the_token(monkeypatch
     assert len(updates) == 1
     sql, params = updates[0]
     assert "lower(display_name) = lower(email)" in sql
-    assert params == {"display_name": "Alice Example", "auth_uid": str(uid)}
+    assert params["display_name"] == "Alice Example"
+    assert params["auth_uid"] == str(uid)
     # Mirrored token first, then the rename, each committed.
     sqls = [c[0] for c in session.calls]
     token_at = next(i for i, s in enumerate(sqls) if "oauth_access_tokens" in s)
@@ -369,9 +372,36 @@ async def test_bridge_replaces_an_email_display_name_after_the_token(monkeypatch
 
 async def test_bridge_keeps_a_display_name_that_is_not_the_email(monkeypatch):
     monkeypatch.setattr(settings, "WS_OSM_TOKEN_BRIDGE_ENABLED", True)
-    session = RecordingSession(email_display_name=False)
+    session = RecordingSession()
 
     await _bridge(session, uuid4(), "Alice Example")
+
+    assert session.sql_for("UPDATE public.users SET display_name") == []
+    assert session.commits == 1
+
+
+async def test_bridge_replaces_its_own_fallback_once_the_name_is_usable(monkeypatch):
+    monkeypatch.setattr(settings, "WS_OSM_TOKEN_BRIDGE_ENABLED", True)
+    uid = uuid4()
+    session = RecordingSession(placeholder_display_name=f"TDEI user {uid.hex[:8]}")
+
+    await _bridge(session, uid, "Alice Example")
+
+    # Only the caller's own fallbacks count as placeholders.
+    select = next(c for c in session.calls if c[0].startswith("SELECT display_name"))
+    assert select[1]["short_fallback"] == f"TDEI user {uid.hex[:8]}"
+    assert select[1]["full_fallback"] == f"TDEI user {uid}"
+    updates = session.sql_for("UPDATE public.users SET display_name")
+    assert len(updates) == 1
+    assert updates[0][1]["display_name"] == "Alice Example"
+
+
+async def test_bridge_leaves_its_fallback_while_the_name_is_unusable(monkeypatch):
+    monkeypatch.setattr(settings, "WS_OSM_TOKEN_BRIDGE_ENABLED", True)
+    uid = uuid4()
+    session = RecordingSession(placeholder_display_name=f"TDEI user {uid.hex[:8]}")
+
+    await _bridge(session, uid, "alice@example.com")
 
     assert session.sql_for("UPDATE public.users SET display_name") == []
     assert session.commits == 1
@@ -380,7 +410,8 @@ async def test_bridge_keeps_a_display_name_that_is_not_the_email(monkeypatch):
 async def test_bridge_rename_failure_keeps_the_mirrored_token(monkeypatch):
     monkeypatch.setattr(settings, "WS_OSM_TOKEN_BRIDGE_ENABLED", True)
     session = RecordingSession(
-        email_display_name=True, fail_on="UPDATE public.users SET display_name"
+        placeholder_display_name="alice@example.com",
+        fail_on="UPDATE public.users SET display_name",
     )
 
     await _bridge(session, uuid4(), "Alice Example")
