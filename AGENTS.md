@@ -20,8 +20,10 @@ Flags:
 
 * `--fail-fast` — stop at the first failing step.
 * `--integration` — additionally run `pytest -m integration`, the
-  testcontainers/PostGIS suite. Needs a running Docker daemon. CI passes this;
-  locally it is usually unnecessary (~1 min).
+  testcontainers/PostGIS suite, then fail if total coverage of `api/` (unit
+  and integration together) is below 90%. Needs a running Docker daemon, and
+  takes about 5 minutes. CI passes this flag, so run it before pushing code
+  that isn't covered by tests. Without it, the coverage gate isn't checked.
 
 To auto-fix the formatting half:
 
