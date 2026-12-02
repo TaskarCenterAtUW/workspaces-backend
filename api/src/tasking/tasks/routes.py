@@ -169,6 +169,11 @@ async def get_task(
     return await task_repo.get_task(workspace_id, project_id, task_number)
 
 
+# Public on purpose: no token and no workspace check. The frontend's task
+# editor hands this URL to the map editor (`&data=<url>` in its hash), and the
+# map editor fetches it without the user's token. Only the task's outline is
+# exposed.
+# @test: Test that this endpoint answers without a token, for a caller who isn't signed in
 @router.get(
     "/tasks/{task_number}/boundary.geojson",
     response_model=TaskBoundariesFeatureCollection,

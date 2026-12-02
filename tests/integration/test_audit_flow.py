@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -252,3 +253,96 @@ class TestAuditIncludeDeleted:
         )
         assert r.status_code == 200, r.text
         assert r.json()["pagination"]["total"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Workflow 4 — the filters, checked against the unfiltered listing.
+# ---------------------------------------------------------------------------
+
+
+async def _events(client, url: str, **params) -> list[dict]:
+    r = await client.get(url, params={"page_size": 200, **params})
+    assert r.status_code == 200, r.text
+    return r.json()["results"]
+
+
+async def _lock_and_unlock(client, wid: int, pid: int, task_number: int) -> None:
+    lock = f"{API.format(wid=wid)}/{pid}/tasks/{task_number}/lock"
+    assert (await client.post(lock)).status_code in (200, 201)
+    assert (await client.delete(lock)).status_code in (200, 204)
+
+
+def _ids(events: list[dict]) -> set[int]:
+    return {e["id"] for e in events}
+
+
+def _at(event: dict) -> datetime:
+    return datetime.fromisoformat(event["occurred_at"])
+
+
+async def _assert_time_filters_are_inclusive(client, url: str, events: list[dict]):
+    """occurred_from / occurred_to keep events at or after / at or before a
+    pivot event's time, the pivot included."""
+    pivot = events[len(events) // 2]
+    at = pivot["occurred_at"]
+
+    after = await _events(client, url, occurred_from=at)
+    before = await _events(client, url, occurred_to=at)
+
+    assert _ids(after) == {e["id"] for e in events if _at(e) >= _at(pivot)}
+    assert _ids(before) == {e["id"] for e in events if _at(e) <= _at(pivot)}
+    assert pivot["id"] in _ids(after) & _ids(before)
+
+
+class TestAuditFilters:
+    async def test_project_events_filter_by_task_number_and_time(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """task_number matches details.taskNumber; the time bounds are inclusive."""
+        wid = seeded_workspace_id
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project_with_tasks(client, wid, contributor)
+        override_user(contributor)
+        await _lock_and_unlock(client, wid, pid, 1)
+        await _lock_and_unlock(client, wid, pid, 2)
+        url = f"{API.format(wid=wid)}/{pid}/audit"
+        events = await _events(client, url)
+
+        task_2 = await _events(client, url, task_number=2)
+
+        assert task_2
+        assert _ids(task_2) == {
+            e["id"] for e in events if e["details"].get("taskNumber") == 2
+        }
+        await _assert_time_filters_are_inclusive(client, url, events)
+
+    async def test_task_events_filter_by_type_actor_and_time(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """On one task's listing: event_type, actor_user_id and the time bounds."""
+        wid = seeded_workspace_id
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project_with_tasks(client, wid, contributor)
+        override_user(contributor)
+        await _lock_and_unlock(client, wid, pid, 1)
+        override_user(as_lead)
+        await _lock_and_unlock(client, wid, pid, 1)
+        url = f"{API.format(wid=wid)}/{pid}/tasks/1/audit"
+        events = await _events(client, url)
+
+        unlocked = await _events(client, url, event_type="task_unlocked")
+        by_contributor = await _events(
+            client, url, actor_user_id=str(contributor.user_uuid)
+        )
+
+        assert len(unlocked) == 2
+        assert _ids(unlocked) == {
+            e["id"] for e in events if e["event_type"] == "task_unlocked"
+        }
+        assert by_contributor and len(by_contributor) < len(events)
+        assert _ids(by_contributor) == {
+            e["id"]
+            for e in events
+            if e["actor"]["user_id"] == str(contributor.user_uuid)
+        }
+        await _assert_time_filters_are_inclusive(client, url, events)

@@ -76,6 +76,7 @@ _GRID_MAX_KM2 = (_GRID_SIZE_M / 1000.0) ** 2
 # ---------------------------------------------------------------------------
 
 
+# @test: Test that _polygon_to_shapely returns a valid Polygon, and is a 422 for geometry Shapely can't parse, for a non-Polygon, and for a self-intersecting polygon
 def _polygon_to_shapely(geom_dict: dict) -> ShapelyPolygon:
     try:
         geom = shapely_shape(geom_dict)
@@ -269,6 +270,7 @@ class TaskingTaskRepository:
         )
         return rs.scalar_one_or_none()
 
+    # @test: Test that _project_role returns lead for a workspace lead even with an explicit non-lead project role, else the explicit project role, else validator or contributor from the workspace role, else None
     async def _project_role(
         self, project_id: int, user: UserInfo, workspace_id: int
     ) -> Optional[str]:
@@ -704,6 +706,8 @@ class TaskingTaskRepository:
         task = await self._get_task(project_id, task_number)
         return await self._to_task_response(task)
 
+    # @test: Test that get_task_geojson returns a FeatureCollection holding one Feature: the task's polygon, with its taskNumber
+    # @test: Test that get_task_geojson is a 404 for an unknown task
     async def get_task_geojson(
         self, workspace_id: int, project_id: int, task_number: int
     ) -> TaskBoundariesFeatureCollection:
@@ -729,6 +733,7 @@ class TaskingTaskRepository:
 
     # ---- lock / unlock / extend / reset ----------------------------------
 
+    # @test: Test that lock_task is a 409 when the project isn't open, and a 403 for a task in a terminal state (completed)
     async def lock_task(
         self,
         workspace_id: int,
@@ -871,6 +876,7 @@ class TaskingTaskRepository:
         )
         await self.session.commit()
 
+    # @test: Test that extend_lock is a 409 when the task has no active lock, and a 403 for anyone but the lock holder
     async def extend_lock(
         self,
         workspace_id: int,
@@ -1172,6 +1178,11 @@ class TaskingTaskRepository:
         refreshed = await self._get_task(project_id, task_number)
         return await self._to_task_response(refreshed)
 
+    # @test: Test that submit_changeset records the lock holder's changeset against the task and lock, writes a CHANGESET_SUBMITTED audit event, and returns the new row's id
+    # @test: Test that submit_changeset is a 403 when the caller doesn't hold the task's active lock, including when nobody does
+    # @test: Test that submit_changeset is a 409 when the project isn't open
+    # @test: Test that submit_changeset is a 422 for a changeset that doesn't exist in this workspace, and a 403 for one another user made
+    # @test: Test that submit_changeset is a 409 for a changeset already submitted for any task in the workspace
     async def submit_changeset(
         self,
         workspace_id: int,
@@ -1181,10 +1192,53 @@ class TaskingTaskRepository:
         changesetId: int,
     ) -> int:
         project = await self._get_project(workspace_id, project_id)
+        if project.status != ProjectStatus.OPEN:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Project is not open",
+            )
         task = await self._get_task(project_id, task_number)
         lock = await self._get_active_lock(task.id)  # type: ignore[arg-type]
         if lock is None or lock.user_auth_uid != str(current_user.user_uuid):
             raise ForbiddenException("Caller does not hold the active lock")
+
+        # One query for both changeset checks: who made it in this workspace,
+        # and whether it's already been submitted.
+        #
+        # Workspace changesets live in the workspace's own schema, which is
+        # named here rather than put on the search_path: this transaction goes
+        # on to insert into tasking_changesets and tasking_audit_events by bare
+        # name, and older workspace schemas still carry copies of those tables
+        # (see CLAUDE.md). int() keeps the interpolated name safe. Changeset ids
+        # are per workspace schema, so a changeset counts once across every
+        # project in the workspace.
+        check = await self.session.execute(
+            text(
+                "SELECT "
+                "(SELECT u.auth_uid "
+                f' FROM "workspace-{int(workspace_id)}".changesets c '
+                " JOIN public.users u ON u.id = c.user_id WHERE c.id = :cs), "
+                "EXISTS (SELECT 1 FROM tasking_changesets tc "
+                " JOIN tasking_projects p ON p.id = tc.project_id "
+                " WHERE p.workspace_id = :wid AND tc.osm_changeset_id = :cs)"
+            ),
+            {"cs": changesetId, "wid": workspace_id},
+        )
+        owner_uid, already_submitted = check.one()
+        if owner_uid is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Changeset {changesetId} doesn't exist in this workspace",
+            )
+        if owner_uid != str(current_user.user_uuid):
+            raise ForbiddenException(
+                f"Changeset {changesetId} was made by another user"
+            )
+        if already_submitted:
+            raise AlreadyExistsException(
+                f"Changeset {changesetId} has already been submitted"
+            )
+
         now = datetime.now()
 
         # Record the changeset row.

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import random
+
 import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 pytestmark = pytest.mark.integration
 
@@ -935,3 +939,384 @@ class TestTaskReset:
         assert body["status"] == "to_map"
         assert body["lock"] is None
         assert body["last_mapper"] is None
+
+
+# ---------------------------------------------------------------------------
+# Task boundary GeoJSON, changeset submission, and lock guards.
+# ---------------------------------------------------------------------------
+
+
+async def _sql(url: str, sql: str, **params) -> list:
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            return list((await conn.execute(text(sql), params)).all())
+    finally:
+        await engine.dispose()
+
+
+async def _open_with(client, wid, extra_user_factory, suffix, *tasks, review=True):
+    """An open project with these tasks, plus its contributor and validator."""
+    contributor = await extra_user_factory("contributor")
+    validator = await extra_user_factory("validator")
+    pid = await _create_open_project(
+        client,
+        wid,
+        contributor_uuid=contributor.user_uuid,
+        validator_uuid=validator.user_uuid,
+        task_polygons=list(tasks),
+        review_required=review,
+        name_suffix=suffix,
+    )
+    return pid, contributor, validator
+
+
+def _changeset_id() -> int:
+    # Each submitted id stays recorded against the shared seed workspace, and
+    # a repeat is refused, so every test uses fresh ids.
+    return random.randint(10**6, 10**9)
+
+
+@pytest.fixture
+async def workspace_changesets(_pg_url):
+    """``await add(workspace_id, changeset_id, user)`` makes an OSM changeset
+    by ``user`` exist in that workspace's schema.
+
+    The test database has no OSM Rails tables, so each schema gets a bare
+    ``changesets`` table with the two columns submit_changeset reads. The
+    schemas are dropped afterwards.
+    """
+    engine = create_async_engine(_pg_url)
+    schemas: set[str] = set()
+
+    async def add(workspace_id: int, changeset_id: int, user) -> None:
+        schema = f"workspace-{int(workspace_id)}"
+        async with engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema}"'))
+            await conn.execute(
+                text(
+                    f'CREATE TABLE IF NOT EXISTS "{schema}".changesets '
+                    "(id bigint PRIMARY KEY, user_id bigint NOT NULL)"
+                )
+            )
+            await conn.execute(
+                text(
+                    f'INSERT INTO "{schema}".changesets (id, user_id) '
+                    "SELECT :cs, id FROM public.users WHERE auth_uid = :uid"
+                ),
+                {"cs": changeset_id, "uid": str(user.user_uuid)},
+            )
+        schemas.add(schema)
+
+    yield add
+    async with engine.begin() as conn:
+        for schema in schemas:
+            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+    await engine.dispose()
+
+
+class TestTaskBoundaryGeojson:
+    async def test_returns_the_task_polygon_and_number(
+        self, client, as_lead, seeded_workspace_id, extra_user_factory
+    ):
+        """A FeatureCollection holding one Feature: the task's polygon."""
+        pid, _, _ = await _open_with(
+            client, seeded_workspace_id, extra_user_factory, "-geojson", TASK_A, TASK_B
+        )
+
+        r = await client.get(
+            f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks/2/boundary.geojson"
+        )
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["type"] == "FeatureCollection"
+        [feature] = body["features"]
+        assert feature["properties"] == {"taskNumber": 2}
+        assert feature["geometry"] == TASK_B
+
+    async def test_unknown_task_is_404(
+        self, client, as_lead, seeded_workspace_id, extra_user_factory
+    ):
+        """A task number the project doesn't have."""
+        pid, _, _ = await _open_with(
+            client, seeded_workspace_id, extra_user_factory, "-geojson404", TASK_A
+        )
+
+        r = await client.get(
+            f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks/99/boundary.geojson"
+        )
+
+        assert r.status_code == 404, r.text
+
+    async def test_answers_without_a_token(
+        self, client, as_lead, seeded_workspace_id, extra_user_factory
+    ):
+        """Public on purpose: the map editor fetches it without the user's token."""
+        from api.core.security import validate_token
+        from api.main import app
+
+        pid, _, _ = await _open_with(
+            client, seeded_workspace_id, extra_user_factory, "-geojson-public", TASK_A
+        )
+        tasks = f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks"
+        # Nobody signed in from here on: the real token check runs, and the
+        # client sends no Authorization header.
+        app.dependency_overrides.pop(validate_token, None)
+
+        r = await client.get(f"{tasks}/1/boundary.geojson")
+
+        assert r.status_code == 200, r.text
+        assert r.json()["features"][0]["geometry"] == TASK_A
+        # A neighbouring route does need a token, so the caller really has none.
+        assert (await client.get(f"{tasks}/1")).status_code in (401, 403)
+
+
+class TestSubmitChangeset:
+    async def test_lock_holder_records_a_changeset(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        workspace_changesets,
+        _pg_url,
+    ):
+        """The caller's own changeset in this workspace is stored against the
+        task and the caller's active lock, audited, and its row id returned."""
+        wid = seeded_workspace_id
+        pid, contributor, _ = await _open_with(
+            client, wid, extra_user_factory, "-changeset", TASK_A
+        )
+        cs = _changeset_id()
+        await workspace_changesets(wid, cs, contributor)
+        override_user(contributor)
+        base = f"{API.format(wid=wid)}/{pid}/tasks/1"
+        assert (await client.post(f"{base}/lock")).status_code == 200
+
+        r = await client.post(f"{base}/submit-changeset", json={"osm_changeset_id": cs})
+
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert (body["osm_changeset_id"], body["task_number"]) == (cs, 1)
+        rows = await _sql(
+            _pg_url,
+            "SELECT c.id, c.user_auth_uid, c.osm_changeset_id, t.task_number, "
+            "l.released_at IS NULL "
+            "FROM tasking_changesets c "
+            "JOIN tasking_tasks t ON t.id = c.task_id "
+            "JOIN tasking_locks l ON l.id = c.lock_id "
+            "WHERE c.project_id = :pid",
+            pid=pid,
+        )
+        assert rows == [(body["inserted_id"], str(contributor.user_uuid), cs, 1, True)]
+        r = await client.get(
+            f"{base}/audit", params={"event_type": "changeset_submitted"}
+        )
+        [event] = r.json()["results"]
+        assert event["details"] == {"taskNumber": 1, "osmChangesetId": cs}
+        assert event["actor"]["user_id"] == str(contributor.user_uuid)
+
+    async def test_only_the_lock_holder_can_submit(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """403 for someone else's lock, and for a task nobody has locked."""
+        wid = seeded_workspace_id
+        pid, contributor, validator = await _open_with(
+            client, wid, extra_user_factory, "-changeset403", TASK_A, TASK_B
+        )
+        tasks = f"{API.format(wid=wid)}/{pid}/tasks"
+        override_user(contributor)
+        assert (await client.post(f"{tasks}/1/lock")).status_code == 200
+        override_user(validator)
+
+        for task_number in (1, 2):
+            r = await client.post(
+                f"{tasks}/{task_number}/submit-changeset",
+                json={"osm_changeset_id": _changeset_id()},
+            )
+            assert r.status_code == 403, (task_number, r.text)
+
+    async def test_refused_unless_the_project_is_open(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """A draft project's tasks take no changesets."""
+        projects = API.format(wid=seeded_workspace_id)
+        r = await client.post(projects, json={"name": "changeset-in-draft"})
+        assert r.status_code == 201, r.text
+        pid = r.json()["id"]
+        await client.post(f"{projects}/{pid}/aoi", json=AOI_UNIT_SQUARE)
+        r = await client.post(
+            f"{projects}/{pid}/tasks/save",
+            json={"source": "import", "feature_collection": _fc(TASK_A)},
+        )
+        assert r.status_code == 201, r.text
+
+        r = await client.post(
+            f"{projects}/{pid}/tasks/1/submit-changeset",
+            json={"osm_changeset_id": _changeset_id()},
+        )
+
+        assert r.status_code == 409, r.text
+        assert "not open" in r.json()["detail"]
+
+    async def test_the_changeset_must_exist_in_this_workspace(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        workspace_changesets,
+    ):
+        """422 for an id this workspace has no changeset for, even when another
+        workspace has one by that id."""
+        wid = seeded_workspace_id
+        pid, contributor, _ = await _open_with(
+            client, wid, extra_user_factory, "-changeset422", TASK_A
+        )
+        elsewhere, missing = _changeset_id(), _changeset_id()
+        await workspace_changesets(wid, _changeset_id(), contributor)
+        await workspace_changesets(wid + 100_000, elsewhere, contributor)
+        override_user(contributor)
+        task = f"{API.format(wid=wid)}/{pid}/tasks/1"
+        assert (await client.post(f"{task}/lock")).status_code == 200
+
+        for cs in (missing, elsewhere):
+            r = await client.post(
+                f"{task}/submit-changeset", json={"osm_changeset_id": cs}
+            )
+            assert r.status_code == 422, (cs, r.text)
+            assert "doesn't exist in this workspace" in r.json()["detail"]
+
+    async def test_the_changeset_must_be_the_callers(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        workspace_changesets,
+    ):
+        """403 for a changeset another user made."""
+        wid = seeded_workspace_id
+        pid, contributor, validator = await _open_with(
+            client, wid, extra_user_factory, "-changeset-owner", TASK_A
+        )
+        cs = _changeset_id()
+        await workspace_changesets(wid, cs, validator)
+        override_user(contributor)
+        task = f"{API.format(wid=wid)}/{pid}/tasks/1"
+        assert (await client.post(f"{task}/lock")).status_code == 200
+
+        r = await client.post(f"{task}/submit-changeset", json={"osm_changeset_id": cs})
+
+        assert r.status_code == 403, r.text
+        assert "another user" in r.json()["detail"]
+
+    async def test_a_changeset_counts_once_per_workspace(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        workspace_changesets,
+    ):
+        """409 for a changeset already submitted, whether for the same task or
+        for a task in another project of the workspace."""
+        wid = seeded_workspace_id
+        contributor = await extra_user_factory("contributor")
+        validator = await extra_user_factory("validator")
+        first, second = [
+            await _create_open_project(
+                client,
+                wid,
+                contributor_uuid=contributor.user_uuid,
+                validator_uuid=validator.user_uuid,
+                task_polygons=[TASK_A],
+                name_suffix=f"-changeset-once-{n}",
+            )
+            for n in (1, 2)
+        ]
+        cs = _changeset_id()
+        await workspace_changesets(wid, cs, contributor)
+        override_user(contributor)
+        projects = API.format(wid=wid)
+        for pid in (first, second):
+            r = await client.post(f"{projects}/{pid}/tasks/1/lock")
+            assert r.status_code == 200, r.text
+        body = {"osm_changeset_id": cs}
+        r = await client.post(f"{projects}/{first}/tasks/1/submit-changeset", json=body)
+        assert r.status_code == 200, r.text
+
+        for pid in (first, second):
+            r = await client.post(
+                f"{projects}/{pid}/tasks/1/submit-changeset", json=body
+            )
+            assert r.status_code == 409, (pid, r.text)
+            assert "already been submitted" in r.json()["detail"]
+
+
+class TestLockGuards:
+    async def test_cannot_lock_in_a_project_that_is_not_open(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """Tasks in a draft project can't be locked yet."""
+        projects = API.format(wid=seeded_workspace_id)
+        r = await client.post(projects, json={"name": "lock-in-draft"})
+        assert r.status_code == 201, r.text
+        pid = r.json()["id"]
+        await client.post(f"{projects}/{pid}/aoi", json=AOI_UNIT_SQUARE)
+        r = await client.post(
+            f"{projects}/{pid}/tasks/save",
+            json={"source": "import", "feature_collection": _fc(TASK_A)},
+        )
+        assert r.status_code == 201, r.text
+
+        r = await client.post(f"{projects}/{pid}/tasks/1/lock")
+
+        assert r.status_code == 409, r.text
+        assert "not open" in r.json()["detail"]
+
+    async def test_cannot_lock_a_completed_task(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """Completed is terminal: no one can lock it again."""
+        pid, contributor, _ = await _open_with(
+            client,
+            seeded_workspace_id,
+            extra_user_factory,
+            "-terminal",
+            TASK_A,
+            review=False,
+        )
+        task = f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks/1"
+        override_user(contributor)
+        assert (await client.post(f"{task}/lock")).status_code == 200
+        r = await client.post(f"{task}/submit", json={"done": True})
+        assert r.json()["status"] == "completed", r.text
+
+        r = await client.post(f"{task}/lock")
+
+        assert r.status_code == 403, r.text
+        assert "terminal" in r.json()["detail"]
+
+    async def test_extend_needs_an_active_lock_held_by_the_caller(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """409 with no lock to extend; 403 for someone else's lock."""
+        pid, contributor, validator = await _open_with(
+            client, seeded_workspace_id, extra_user_factory, "-extend", TASK_A
+        )
+        task = f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks/1"
+        override_user(contributor)
+
+        r = await client.post(f"{task}/extend")
+        assert r.status_code == 409, r.text
+
+        assert (await client.post(f"{task}/lock")).status_code == 200
+        override_user(validator)
+        r = await client.post(f"{task}/extend")
+        assert r.status_code == 403, r.text
