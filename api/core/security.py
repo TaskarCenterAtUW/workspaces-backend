@@ -5,6 +5,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 from enum import StrEnum
+from urllib.parse import quote
 from uuid import UUID
 
 import cachetools
@@ -364,6 +365,279 @@ async def fetch_tdei_dataset(
     return None
 
 
+def _parse_tdei_datetime(value: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp from TDEI; None when missing or unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+class TdeiReferralCode:
+    """A TDEI referral code (a "campaign") as returned by
+    ``GET /referral-codes/{code}``.
+
+    That endpoint answers only for a code that is currently usable, and its
+    body has no project group or id: which project group a code belongs to can
+    only be read from the project group's own list of codes.
+    """
+
+    def __init__(
+        self,
+        *,
+        code: str,
+        name: str,
+        valid_from: datetime | None,
+        valid_to: datetime | None,
+    ) -> None:
+        self.code = code
+        self.name = name
+        self.valid_from = valid_from
+        self.valid_to = valid_to
+
+
+# @test: Test that fetch_tdei_referral_code returns the code's name and validity, None when TDEI answers 410, and 502 when TDEI is unreachable, answers another status, or returns a non-JSON or non-object body
+# @test: Test that fetch_tdei_referral_code URL-encodes the code in the path
+async def fetch_tdei_referral_code(code: str) -> TdeiReferralCode | None:
+    """Look up a referral code via ``GET /referral-codes/{code}`` on TDEI.
+
+    The endpoint is public, so no token is sent. Returns None when TDEI answers
+    410, which it does for a code that doesn't exist *and* for one that is
+    expired or inactive -- TDEI doesn't tell them apart. Raises 502 if TDEI is
+    unreachable or answers with anything else unusable.
+    """
+    if _tdei_client is None:  # pragma: no cover — lifespan should init this
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI client is not initialised",
+        )
+
+    try:
+        response = await _tdei_client.get(f"referral-codes/{quote(code, safe='')}")
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach TDEI backend to look up the referral code",
+        ) from None
+
+    if response.status_code == 410:
+        return None
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"TDEI returned {response.status_code} for the referral code",
+        )
+
+    try:
+        body = response.json()
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI returned a non-JSON body",
+        ) from None
+
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI returned an unexpected response shape for a referral code",
+        )
+
+    return TdeiReferralCode(
+        code=str(body.get("code") or code),
+        name=str(body.get("name") or ""),
+        valid_from=_parse_tdei_datetime(body.get("valid_from")),
+        valid_to=_parse_tdei_datetime(body.get("valid_to")),
+    )
+
+
+class TdeiProjectGroupReferralCode:
+    """A referral code as a project group's own list returns it
+    (``GET /project-group/{id}/referral-codes``): unlike the public lookup, it
+    carries the code's id and whether it is active."""
+
+    def __init__(
+        self,
+        *,
+        id: str,
+        code: str,
+        name: str,
+        is_active: bool,
+        valid_to: datetime | None,
+    ) -> None:
+        self.id = id
+        self.code = code
+        self.name = name
+        self.is_active = is_active
+        self.valid_to = valid_to
+
+    @property
+    def is_usable(self) -> bool:
+        """Active and not past its end date (if it has one)."""
+        return self.is_active and (
+            self.valid_to is None or self.valid_to >= datetime.now(timezone.utc)
+        )
+
+
+# @test: Test that fetch_tdei_pg_referral_code returns the project group's code matching case-insensitively, None when the group has no such code, and 502 when TDEI is unreachable, refuses the caller, answers another status, or returns an unusable body
+async def fetch_tdei_pg_referral_code(
+    project_group_id: str, code: str, bearer_token: str
+) -> TdeiProjectGroupReferralCode | None:
+    """Find ``code`` in a project group's referral codes on TDEI.
+
+    This is the only TDEI call that says which project group a code belongs
+    to. TDEI lets only that group's POCs (and TDEI admins) make it, so call
+    it with a POC's token. Its ``code`` filter is a partial match, so the exact
+    code is picked out here, case-insensitively as TDEI itself compares codes.
+    Returns None when the group has no such code. Raises 502 for any failure,
+    a 401/403 included: the caller has already been checked to be a POC.
+    """
+    if _tdei_client is None:  # pragma: no cover — lifespan should init this
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI client is not initialised",
+        )
+
+    try:
+        response = await _tdei_client.get(
+            f"project-group/{quote(project_group_id, safe='')}/referral-codes",
+            headers={"Authorization": f"Bearer {bearer_token}"},
+            params={"code": code, "page_no": 1, "page_size": 50},
+        )
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach TDEI backend to look up the campaign",
+        ) from None
+
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"TDEI returned {response.status_code} listing the project "
+                "group's campaigns"
+            ),
+        )
+
+    try:
+        body = response.json()
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI returned a non-JSON body",
+        ) from None
+
+    rows = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI returned an unexpected response shape for campaigns",
+        )
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("code") or "").upper() != code.upper():
+            continue
+        return TdeiProjectGroupReferralCode(
+            id=str(row.get("id") or ""),
+            code=str(row.get("code")),
+            name=str(row.get("name") or ""),
+            is_active=row.get("is_active") is True,
+            valid_to=_parse_tdei_datetime(row.get("valid_to")),
+        )
+    return None
+
+
+# @test: Test that apply_tdei_referral_code posts with the user's token and returns on a true 200, raises 403 when TDEI answers 410, and 502 when TDEI is unreachable, rejects the token, answers another status, or answers anything but true
+async def apply_tdei_referral_code(code: str, bearer_token: str) -> None:
+    """Add the token's user to the code's project group via
+    ``POST /referral-codes/apply/{code}`` on TDEI.
+
+    Raises 403 when TDEI answers 410 (the code is expired, inactive or
+    unknown). Raises 502 for anything else unusable -- including a 401:
+    validate_token has already accepted the token, so a rejection here is a
+    TDEI-side mismatch, not an expired session the client should act on.
+    """
+    if _tdei_client is None:  # pragma: no cover — lifespan should init this
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI client is not initialised",
+        )
+
+    try:
+        response = await _tdei_client.post(
+            f"referral-codes/apply/{quote(code, safe='')}",
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not reach TDEI backend to apply the referral code",
+        ) from None
+
+    if response.status_code == 410:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This invite has expired. Ask your lead for a new QR code.",
+        )
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"TDEI returned {response.status_code} applying the referral code",
+        )
+
+    try:
+        applied = response.json()
+    except Exception:
+        applied = None
+    if applied is not True:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TDEI did not confirm applying the referral code",
+        )
+
+
+# @test: Test that fetch_tdei_project_group_name returns the matching group's name, and None (without raising) when TDEI is unreachable, answers non-200, or has no matching group
+async def fetch_tdei_project_group_name(
+    project_group_id: str, bearer_token: str
+) -> str | None:
+    """Name of a project group via ``GET /project-group?tdei_project_group_id=``.
+
+    Only used for display, so any failure returns None rather than an error:
+    a screen without the group's name is better than no screen.
+    """
+    if _tdei_client is None:  # pragma: no cover — lifespan should init this
+        return None
+
+    try:
+        response = await _tdei_client.get(
+            "project-group",
+            headers={"Authorization": f"Bearer {bearer_token}"},
+            params={"tdei_project_group_id": project_group_id},
+        )
+        rows = response.json() if response.status_code == 200 else None
+    except Exception as e:
+        logger.warning(f"Could not fetch TDEI project group name: {e}")
+        return None
+
+    if not isinstance(rows, list):
+        logger.warning(
+            f"TDEI project group lookup answered {response.status_code}; "
+            "showing no name"
+        )
+        return None
+
+    for row in rows:
+        if isinstance(row, dict) and same_uuid(
+            row.get("tdei_project_group_id"), project_group_id
+        ):
+            name = row.get("name") or row.get("project_group_name")
+            return str(name) if name else None
+    return None
+
+
 def evict_user_from_cache(auth_uid: UUID) -> None:
     """
     Evict a user's cached UserInfo object so that their next request re-fetches
@@ -667,6 +941,14 @@ class UserInfo:
                     return True
 
         return False
+
+    # @test: Test that isProjectGroupPoc is true only for a group where the user holds the poc role, matching ids regardless of case
+    def isProjectGroupPoc(self, project_group_id: object) -> bool:
+        return any(
+            same_uuid(pg.project_group_id, project_group_id)
+            and TdeiProjectGroupRole.POINT_OF_CONTACT in pg.tdeiRoles
+            for pg in self.projectGroups
+        )
 
     # user has been granted validator rights in OSM DB for this workspace
     def isWorkspaceValidator(self, workspaceId: int) -> bool:
