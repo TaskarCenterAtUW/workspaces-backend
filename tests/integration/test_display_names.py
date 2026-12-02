@@ -76,10 +76,12 @@ async def test_a_taken_name_is_matched_case_insensitively_and_normalised(
         await engine.dispose()
 
 
-async def test_only_an_email_display_name_is_replaced(_migrated_db):
+async def test_only_a_placeholder_display_name_is_replaced(_migrated_db):
+    """A user's own email or own "TDEI user <id>" fallback is replaced; any
+    other name, including someone else's fallback, is kept."""
     _task_url, osm_url = _migrated_db
     tag = uuid4().hex[:6]
-    leaked, named = str(uuid4()), str(uuid4())
+    leaked, fallback, named, others = (str(uuid4()) for _ in range(4))
     engine = create_async_engine(osm_url)
     try:
         async with engine.begin() as conn:
@@ -91,26 +93,45 @@ async def test_only_an_email_display_name_is_replaced(_migrated_db):
             )
             await _insert_user(
                 conn,
+                auth_uid=fallback,
+                email=f"erin.{tag}@example.com",
+                display_name=f"TDEI user {fallback.replace('-', '')[:8]}",
+            )
+            await _insert_user(
+                conn,
                 auth_uid=named,
                 email=f"dee.{tag}@example.com",
                 display_name=f"Dee {tag}",
             )
+            await _insert_user(
+                conn,
+                auth_uid=others,
+                email=f"fay.{tag}@example.com",
+                display_name=f"TDEI user {named.replace('-', '')[:8]}",
+            )
 
         async with AsyncSession(engine) as session:
-            await security._replace_email_display_name(
-                session, auth_uid=leaked, name=f"Carol Example {tag}"
-            )
-            await security._replace_email_display_name(
-                session, auth_uid=named, name=f"Someone Else {tag}"
-            )
+            for auth_uid, name in [
+                (leaked, f"Carol Example {tag}"),
+                (fallback, f"Erin Example {tag}"),
+                (named, f"Someone Else {tag}"),
+                (others, f"Fay Example {tag}"),
+            ]:
+                await security._replace_placeholder_display_name(
+                    session, auth_uid=auth_uid, name=name
+                )
 
         async with engine.connect() as conn:
             assert await _display_name(conn, leaked) == f"Carol Example {tag}"
+            assert await _display_name(conn, fallback) == f"Erin Example {tag}"
             assert await _display_name(conn, named) == f"Dee {tag}"
+            assert await _display_name(conn, others) == (
+                f"TDEI user {named.replace('-', '')[:8]}"
+            )
     finally:
         async with engine.begin() as conn:
             await conn.execute(
                 text("DELETE FROM users WHERE auth_uid = ANY(:uids)"),
-                {"uids": [leaked, named]},
+                {"uids": [leaked, fallback, named, others]},
             )
         await engine.dispose()
