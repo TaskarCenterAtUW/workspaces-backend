@@ -125,6 +125,8 @@ def _constraint_name(e: IntegrityError) -> str | None:
     return getattr(inner, "constraint_name", None)
 
 
+# @test: Test that _translate_integrity_error maps a duplicate project name to a 409 AlreadyExists, a role for a user with no `users` row to a 422 saying they haven't signed in, and tasks for a missing project to a 422
+# @test: Test that _translate_integrity_error maps a NOT NULL violation (which has no constraint name on asyncpg) to a 422, any other named constraint to a 409 naming it, and an unnamed one to a generic 409
 def _translate_integrity_error(e: IntegrityError) -> HTTPException:
     """Convert a Postgres constraint violation into an HTTPException."""
     name = _constraint_name(e) or ""
@@ -642,6 +644,10 @@ class TaskingProjectRepository:
         tc = await self._task_count(project.id)  # type: ignore[arg-type]
         return self._to_response(project, task_count=tc)
 
+    # @test: Test that patch updates each field on its own, and that the PROJECT_EDITED audit event lists only the fields sent
+    # @test: Test that patch on a closed project is a 422, and that review_required can't change once the project is out of draft (sending its current value is allowed)
+    # @test: Test that renaming a project to another project's name in the workspace is a 409
+    # @test: Test that a patch with no fields changes nothing and writes no audit event
     async def patch(
         self,
         workspace_id: int,
@@ -825,6 +831,8 @@ class TaskingProjectRepository:
         await self.session.refresh(project)
         return self._to_response(project, task_count=tc)
 
+    # @test: Test that close marks an open project whose tasks are all completed as done, and writes a PROJECT_CLOSED audit event
+    # @test: Test that close is a 422 unless the project is open, and a 409 while any task isn't completed or a lock is still active
     async def close(
         self, workspace_id: int, project_id: int, current_user: UserInfo
     ) -> ProjectResponse:
@@ -879,6 +887,8 @@ class TaskingProjectRepository:
         tc = await self._task_count(project.id)  # type: ignore[arg-type]
         return self._to_response(project, task_count=tc)
 
+    # @test: Test that reset releases every active lock with reason 'reset', returns every task to to_map with its last mapper cleared, and writes a PROJECT_RESET audit event
+    # @test: Test that reset reopens a closed project, and is a 422 on a draft project
     async def reset(
         self, workspace_id: int, project_id: int, current_user: UserInfo
     ) -> ProjectResponse:
