@@ -10,7 +10,7 @@ empty, never read, and dropped (see ``SERVICE_TABLES``), so this migration does
 not visit them.
 
 Revision ID: c4d8e1f2a3b5
-Revises: a7f3c9e2d1b8
+Revises: fa999ee63d39
 Create Date: 2026-12-02 00:00:00.000000
 
 """
@@ -24,7 +24,7 @@ from sqlalchemy.dialects.postgresql import UUID
 
 # revision identifiers, used by Alembic.
 revision: str = "c4d8e1f2a3b5"
-down_revision: Union[str, None] = "a7f3c9e2d1b8"
+down_revision: Union[str, None] = "fa999ee63d39"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
