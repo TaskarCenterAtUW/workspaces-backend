@@ -14,7 +14,7 @@ from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.geometry import shape as shapely_shape
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from api.core.exceptions import (
@@ -1182,6 +1182,7 @@ class TaskingTaskRepository:
     # @test: Test that submit_changeset is a 403 when the caller doesn't hold the task's active lock, including when nobody does
     # @test: Test that submit_changeset is a 409 when the project isn't open
     # @test: Test that submit_changeset is a 422 for a changeset that doesn't exist in this workspace, and a 403 for one another user made
+    # @test: Test that submit_changeset is a 422, not a 500, in a workspace with no OSM data (no changesets table)
     # @test: Test that submit_changeset is a 409 for a changeset already submitted for any task in the workspace
     async def submit_changeset(
         self,
@@ -1212,24 +1213,32 @@ class TaskingTaskRepository:
         # (see CLAUDE.md). int() keeps the interpolated name safe. Changeset ids
         # are per workspace schema, so a changeset counts once across every
         # project in the workspace.
-        check = await self.session.execute(
-            text(
-                "SELECT "
-                "(SELECT u.auth_uid "
-                f' FROM "workspace-{int(workspace_id)}".changesets c '
-                " JOIN public.users u ON u.id = c.user_id WHERE c.id = :cs), "
-                "EXISTS (SELECT 1 FROM tasking_changesets tc "
-                " JOIN tasking_projects p ON p.id = tc.project_id "
-                " WHERE p.workspace_id = :wid AND tc.osm_changeset_id = :cs)"
-            ),
-            {"cs": changesetId, "wid": workspace_id},
+        not_found = HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Changeset {changesetId} doesn't exist in this workspace",
         )
+        try:
+            check = await self.session.execute(
+                text(
+                    "SELECT "
+                    "(SELECT u.auth_uid "
+                    f' FROM "workspace-{int(workspace_id)}".changesets c '
+                    " JOIN public.users u ON u.id = c.user_id WHERE c.id = :cs), "
+                    "EXISTS (SELECT 1 FROM tasking_changesets tc "
+                    " JOIN tasking_projects p ON p.id = tc.project_id "
+                    " WHERE p.workspace_id = :wid AND tc.osm_changeset_id = :cs)"
+                ),
+                {"cs": changesetId, "wid": workspace_id},
+            )
+        except ProgrammingError as e:
+            # 42P01, undefined_table: a workspace with no OSM data has no
+            # changesets table, so nothing can have been uploaded to it.
+            if getattr(e.orig, "sqlstate", None) != "42P01":
+                raise
+            raise not_found from e
         owner_uid, already_submitted = check.one()
         if owner_uid is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Changeset {changesetId} doesn't exist in this workspace",
-            )
+            raise not_found
         if owner_uid != str(current_user.user_uuid):
             raise ForbiddenException(
                 f"Changeset {changesetId} was made by another user"

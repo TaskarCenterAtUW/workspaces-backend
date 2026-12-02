@@ -1190,6 +1190,28 @@ class TestSubmitChangeset:
             assert r.status_code == 422, (cs, r.text)
             assert "doesn't exist in this workspace" in r.json()["detail"]
 
+    async def test_a_workspace_with_no_osm_data_is_a_422(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """No ``"workspace-<id>".changesets`` table at all (dev has tasking
+        projects in such workspaces): still a 422, not a 500 from the missing
+        table."""
+        wid = seeded_workspace_id
+        pid, contributor, _ = await _open_with(
+            client, wid, extra_user_factory, "-changeset-noschema", TASK_A
+        )
+        override_user(contributor)
+        task = f"{API.format(wid=wid)}/{pid}/tasks/1"
+        assert (await client.post(f"{task}/lock")).status_code == 200
+
+        r = await client.post(
+            f"{task}/submit-changeset", json={"osm_changeset_id": _changeset_id()}
+        )
+
+        assert r.status_code == 422, r.text
+        assert "doesn't exist in this workspace" in r.json()["detail"]
+        assert (await client.delete(f"{task}/lock")).status_code == 204
+
     async def test_the_changeset_must_be_the_callers(
         self,
         client,
