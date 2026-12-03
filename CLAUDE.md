@@ -107,6 +107,34 @@ resolve changesets via the endpoint above. Aside from that, a Validator and a
 Contributor have identical permissions in this backend. `isWorkspaceValidator`
 otherwise only appears in the `role` field of `WorkspaceResponse`.
 
+**Team invites: a campaign code authorizes joining instead of membership**
+(AB#4680). A TDEI campaign (TDEI calls it a referral code) can be linked to a
+team (`teams.campaign_id` / `campaign_code`). **Only a POC of the workspace's
+project group may link one**, not every lead (`verify_campaign_link` in
+`api/src/teams/routes.py` → 403). TDEI lets only POCs and TDEI admins list a
+group's codes (`GET project-group/{id}/referral-codes`), and that list is the
+only way to confirm a code belongs to this group. A code from another group
+would add everyone who joins through the QR to *that* group. Any lead may
+unlink a campaign, and leads see it in team responses, so they can still show
+and print the QR. The team's invite QR carries the code, so someone *outside* the
+project group can join:
+
+| Endpoint | Gate |
+|---|---|
+| GET `/workspaces/{id}/teams/{team_id}/invite?code=` | the code matches the team's campaign; read-only |
+| POST `/workspaces/{id}/teams/{team_id}/members` with `{campaignCode}` | the same; a caller outside the PG is first added to it via TDEI `POST referral-codes/apply/{code}` |
+| POST `/workspaces/{id}/teams/{team_id}/members` with no body | unchanged: any PG member may join any team |
+
+* Both skip `getById` (which would 404 an outsider) and use
+  `WorkspaceRepository.getByIdUnchecked`. Check the code before using it, and
+  return only what the flow needs.
+* A wrong code, a team without a campaign, and a team in another workspace all
+  return the same 404. An expired code is 403 on join; on the invite it's
+  `campaignActive: false`.
+* After applying a code, the route calls `evict_user_from_cache`. Project
+  groups come from TDEI and are cached per user, so without the eviction the
+  new group isn't seen until the TTL runs out.
+
 **"Contributor" and "Authenticated User With PG/Workspace Association" are the
 same gate.** `isWorkspaceContributor` simply checks whether the workspace is in
 one of the user's project groups (`accessibleWorkspaceIds`), i.e. PG/workspace
