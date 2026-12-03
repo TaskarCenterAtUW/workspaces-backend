@@ -392,7 +392,8 @@ async def test_update_team_campaign_needs_poc(
     login(lead)
     ws_ok(task_session)
     team = factories.make_team(id=1, name="Old")
-    osm_session.queue(fakes.scalar(True))
+    # The team is queued so that a write getting past the 403 would show.
+    osm_session.queue(fakes.scalar(True), fakes.rows(team))
 
     response = await client.put(f"{base()}/1", json={"name": "Old", **CAMPAIGN})
 
@@ -504,6 +505,28 @@ async def test_join_team_adds_current_user(client, login, task_session, osm_sess
 
     assert response.status_code == 200
     assert response.json()["id"] == 7
+    assert osm_session.commits == 1
+
+
+async def test_join_team_with_empty_body_is_self_join(
+    client, login, task_session, osm_session
+):
+    # `{}` (no campaignCode) behaves like no body, as before codes existed.
+    login(member())
+    joining = factories.make_user(id=7, display_name="Joiner")
+    joining_again = factories.make_user(id=7, display_name="Joiner")
+    joining_again.teams = []
+    ws_ok(task_session)
+    osm_session.queue(
+        fakes.scalar(True),  # assert_team_in_workspace
+        fakes.rows(joining),  # find_current_user
+        fakes.rows(joining_again),  # add_member: load user w/ teams
+        fakes.rows(factories.make_team(id=1, name="T")),  # add_member: get(team)
+    )
+
+    response = await client.post(f"{base()}/1/members", json={})
+
+    assert response.status_code == 200
     assert osm_session.commits == 1
 
 
@@ -641,9 +664,11 @@ def tdei(monkeypatch):
         "referral_error": None,
         "pg_name": "Seattle (from TDEI)",
         "pg_lookups": [],
+        "referral_lookups": [],
     }
 
     async def fake_referral(code):
+        state["referral_lookups"].append(code)
         if state["referral_error"]:
             raise state["referral_error"]
         return state["referral"]
@@ -731,11 +756,21 @@ async def test_invite_code_ignores_case(client, login, task_session, osm_session
     response = await client.get(invite_url(code="abc123"))
 
     assert response.status_code == 200
+    # TDEI is asked about the team's code, not the caller's spelling of it.
+    assert tdei["referral_lookups"] == ["ABC123"]
+
+
+def workspace_not_looked_up(task_session):
+    """Fail the test if the route reads the workspace: a bad invite must be
+    rejected before that, so it can't reveal which workspace ids exist."""
+    task_session.queue(
+        fakes.raises(AssertionError("workspace looked up before the invite"))
+    )
 
 
 async def test_invite_wrong_code_404(client, login, task_session, osm_session, tdei):
     login(outsider())
-    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    workspace_not_looked_up(task_session)
     osm_session.queue(fakes.rows(team_with_campaign()))
 
     response = await client.get(invite_url(code="WRONG"))
@@ -748,7 +783,7 @@ async def test_invite_team_without_campaign_404(
     client, login, task_session, osm_session, tdei
 ):
     login(outsider())
-    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    workspace_not_looked_up(task_session)
     osm_session.queue(fakes.rows(factories.make_team(id=1)))
 
     response = await client.get(invite_url())
@@ -761,7 +796,7 @@ async def test_invite_team_in_other_workspace_404(
     client, login, task_session, osm_session, tdei
 ):
     login(outsider())
-    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    workspace_not_looked_up(task_session)
     other = factories.make_team(
         id=1, workspace_id=2, campaign_id=CAMPAIGN_ID, campaign_code="ABC123"
     )
@@ -775,7 +810,7 @@ async def test_invite_team_in_other_workspace_404(
 
 async def test_invite_missing_team_404(client, login, task_session, osm_session, tdei):
     login(outsider())
-    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    workspace_not_looked_up(task_session)
     osm_session.queue(fakes.empty())
 
     response = await client.get(invite_url())
@@ -784,13 +819,37 @@ async def test_invite_missing_team_404(client, login, task_session, osm_session,
     assert response.json()["detail"] == "Invite not found"
 
 
-async def test_invite_missing_workspace_404(client, login, task_session, tdei):
+async def test_invite_missing_workspace_404(
+    client, login, task_session, osm_session, tdei
+):
     login(outsider())
+    workspace_not_looked_up(task_session)
+    osm_session.queue(fakes.rows(team_with_campaign()))  # in workspace 1
+
+    response = await client.get(invite_url(workspace_id=42))
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Invite not found"
+
+
+async def test_invite_team_whose_workspace_is_gone_404(
+    client, login, task_session, osm_session, tdei
+):
+    # Same answer as any bad invite, not "Workspace with id N not found".
+    login(outsider())
+    osm_session.queue(
+        fakes.rows(
+            factories.make_team(
+                id=1, workspace_id=42, campaign_id=CAMPAIGN_ID, campaign_code="ABC123"
+            )
+        )
+    )
     task_session.queue(fakes.empty())
 
     response = await client.get(invite_url(workspace_id=42))
 
     assert response.status_code == 404
+    assert response.json()["detail"] == "Invite not found"
 
 
 async def test_invite_requires_code(client, login):
@@ -836,7 +895,7 @@ def queue_code_join(task_session, osm_session, team=None):
     task_session.queue(fakes.rows(factories.make_workspace(id=1)))
     osm_session.queue(
         fakes.rows(team or team_with_campaign()),  # get_by_invite -> get(id)
-        fakes.rows(joining),  # get_current_user
+        fakes.rows(joining),  # find_current_user
         fakes.rows(joining_again),  # add_member: load user w/ teams
         fakes.rows(factories.make_team(id=1)),  # add_member: get(team)
     )
@@ -890,7 +949,7 @@ async def test_code_join_bad_invite_404_applies_nothing(
     client, login, task_session, osm_session, tdei_apply, team, code
 ):
     login(outsider())
-    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    workspace_not_looked_up(task_session)
     osm_session.queue(fakes.rows(team))
 
     response = await client.post(f"{base()}/1/members", json={"campaignCode": code})
@@ -900,16 +959,52 @@ async def test_code_join_bad_invite_404_applies_nothing(
     assert osm_session.commits == 0
 
 
-async def test_code_join_missing_workspace_404(client, login, task_session, tdei_apply):
+async def test_code_join_missing_workspace_404(
+    client, login, task_session, osm_session, tdei_apply
+):
     login(outsider())
-    task_session.queue(fakes.empty())
+    workspace_not_looked_up(task_session)
+    osm_session.queue(fakes.rows(team_with_campaign()))  # in workspace 1
 
     response = await client.post(
         f"{base(42)}/1/members", json={"campaignCode": "ABC123"}
     )
 
     assert response.status_code == 404
+    assert response.json()["detail"] == "Invite not found"
     assert tdei_apply["applied"] == []
+
+
+async def test_code_join_sends_the_teams_code_to_tdei(
+    client, login, task_session, osm_session, tdei_apply
+):
+    login(outsider())
+    queue_code_join(task_session, osm_session)
+
+    response = await client.post(f"{base()}/1/members", json={"campaignCode": "abc123"})
+
+    assert response.status_code == 200
+    assert tdei_apply["applied"] == [("ABC123", "test-token")]
+
+
+async def test_code_join_without_users_row_409_applies_nothing(
+    client, login, task_session, osm_session, tdei_apply
+):
+    # No OSM users row yet (the token bridge hasn't made one): refuse before
+    # the caller is added to the project group, which can't be undone.
+    login(outsider())
+    task_session.queue(fakes.rows(factories.make_workspace(id=1)))
+    osm_session.queue(
+        fakes.rows(team_with_campaign()),  # get_by_invite -> get(id)
+        fakes.empty(),  # find_current_user
+    )
+
+    response = await client.post(f"{base()}/1/members", json={"campaignCode": "ABC123"})
+
+    assert response.status_code == 409
+    assert tdei_apply["applied"] == []
+    assert tdei_apply["evicted"] == []
+    assert osm_session.commits == 0
 
 
 @pytest.mark.parametrize("status_code", [403, 502])
@@ -920,7 +1015,10 @@ async def test_code_join_tdei_refusal_adds_nobody(
     login(outsider())
     tdei_apply["error"] = HTTPException(status_code=status_code, detail="no")
     task_session.queue(fakes.rows(factories.make_workspace(id=1)))
-    osm_session.queue(fakes.rows(team_with_campaign()))
+    osm_session.queue(
+        fakes.rows(team_with_campaign()),  # get_by_invite -> get(id)
+        fakes.rows(factories.make_user(id=7)),  # find_current_user
+    )
 
     response = await client.post(f"{base()}/1/members", json={"campaignCode": "ABC123"})
 

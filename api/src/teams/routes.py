@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from api.core.database import get_osm_session, get_task_session
+from api.core.exceptions import NotFoundException
 from api.core.security import (
     UserInfo,
     apply_tdei_referral_code,
@@ -192,9 +193,10 @@ async def get_team_invite(
     ``getById`` access check would answer 404. The code is checked first, and
     only names and flags are returned.
     """
-    workspace = await workspace_repo.getByIdUnchecked(workspace_id)
     team = await team_repo.get_by_invite(team_id, workspace_id, code)
-    referral = await fetch_tdei_referral_code(code)
+    workspace = await _invite_workspace(workspace_repo, workspace_id)
+    assert team.campaign_code is not None  # get_by_invite checked it
+    referral = await fetch_tdei_referral_code(team.campaign_code)
 
     pg_id = str(workspace.tdeiProjectGroupId)
     membership = next(
@@ -341,8 +343,9 @@ async def join_workspace_team(
 ) -> User:
     """Add the caller to a team.
 
-    Without a body this is the existing self-join: any member of the
-    workspace's project group may join any of its teams.
+    Without a ``campaignCode`` (no body, or a body without one) this is the
+    existing self-join: any member of the workspace's project group may join
+    any of its teams.
 
     With a ``campaignCode`` (sent when the user clicks Join Team on a team
     invite QR) the code is the authorization instead: it must match the team's
@@ -350,28 +353,61 @@ async def join_workspace_team(
     applying the code on TDEI. Both memberships change only here, never when
     the invite is opened. Repeating the call is safe: a caller already in the
     group skips the TDEI call, and adding an existing member is a no-op.
+
+    Everything that can fail is checked before the code is applied, because
+    joining the project group on TDEI can't be undone from here.
     """
-    if body is None:
+    code = body.campaignCode if body else None
+    if code is None:
         # Repo guards if workspace doesn't exist or user cannot access:
         await workspace_repo.getById(current_user, workspace_id)
         await team_repo.assert_team_in_workspace(team_id, workspace_id)
+        user = await user_repo.get_current_user(current_user)
     else:
-        workspace = await workspace_repo.getByIdUnchecked(workspace_id)
-        await team_repo.get_by_invite(team_id, workspace_id, body.campaignCode)
+        team = await team_repo.get_by_invite(team_id, workspace_id, code)
+        workspace = await _invite_workspace(workspace_repo, workspace_id)
+        user = await user_repo.find_current_user(current_user)
+        if user is None:
+            # The OSM users row is made by the token bridge when a token is
+            # first seen. Without it the caller can't be put on the team, so
+            # don't add them to the project group either.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Your account is not set up in Workspaces yet. "
+                    "Sign out, sign in again and retry."
+                ),
+            )
 
         in_project_group = any(
             same_uuid(pg.project_group_id, workspace.tdeiProjectGroupId)
             for pg in current_user.projectGroups
         )
         if not in_project_group:
-            await apply_tdei_referral_code(body.campaignCode, current_user.credentials)
+            # Send the team's own code, not the caller's spelling of it: the
+            # two only compared equal after case folding.
+            assert team.campaign_code is not None  # get_by_invite checked it
+            await apply_tdei_referral_code(team.campaign_code, current_user.credentials)
             # Project groups are read from TDEI and cached per user; drop the
             # entry so the caller's next request sees the group they joined.
             evict_user_from_cache(current_user.user_uuid)
 
-    user = await user_repo.get_current_user(current_user)
     await team_repo.add_member(team_id, user.id)
     return user
+
+
+async def _invite_workspace(
+    workspace_repo: WorkspaceRepository, workspace_id: int
+) -> Workspace:
+    """The workspace of an invite whose team and code have been checked.
+
+    A team whose workspace is gone answers the same 404 as any bad invite, so
+    the invite routes never say which workspace ids exist.
+    """
+    try:
+        return await workspace_repo.getByIdUnchecked(workspace_id)
+    except NotFoundException:
+        raise NotFoundException("Invite not found") from None
 
 
 # @test: Test that this endpoint properly validates the user's permissions and returns a 403 if the user is not a workspace lead

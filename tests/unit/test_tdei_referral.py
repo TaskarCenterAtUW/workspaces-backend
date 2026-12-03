@@ -63,6 +63,27 @@ async def test_referral_code_returns_name_and_validity(monkeypatch):
     assert "authorization" not in seen[0].headers
 
 
+async def test_referral_code_naive_dates_are_utc(monkeypatch):
+    use_tdei(
+        monkeypatch,
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "name": "N",
+                "code": "X",
+                "valid_from": "2026-12-01",
+                "valid_to": "2026-12-31T23:59:59",
+            },
+        ),
+    )
+
+    code = await sec.fetch_tdei_referral_code("X")
+
+    assert code is not None
+    assert code.valid_from == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert code.valid_to == datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+
+
 async def test_referral_code_without_end_date(monkeypatch):
     use_tdei(
         monkeypatch,
@@ -269,12 +290,47 @@ async def test_pg_code_missing_is_none(monkeypatch):
     assert await sec.fetch_tdei_pg_referral_code(PG_ID, "ABC123", "tok") is None
 
 
+async def test_pg_code_reads_further_pages(monkeypatch):
+    # 50 partial matches fill page 1; the exact code is on page 2.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["page_no"] == "1":
+            rows = [pg_row(id=f"o{i}", code=f"ABC123{i}") for i in range(50)]
+        else:
+            rows = [pg_row()]
+        return httpx.Response(200, json={"data": rows})
+
+    seen = use_tdei(monkeypatch, handler)
+
+    found = await sec.fetch_tdei_pg_referral_code(PG_ID, "ABC123", "tok")
+
+    assert found is not None
+    assert found.id == "6b1f2c1e-8a8e-4d55-9a57-2f1d2b9f0c11"
+    assert [r.url.params["page_no"] for r in seen] == ["1", "2"]
+
+
+async def test_pg_code_stops_at_a_short_page(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["page_no"] == "1":
+            rows = [pg_row(id=f"o{i}", code=f"ABC123{i}") for i in range(50)]
+        else:
+            rows = [pg_row(id="last", code="ABC123X")]
+        return httpx.Response(200, json={"data": rows})
+
+    seen = use_tdei(monkeypatch, handler)
+
+    assert await sec.fetch_tdei_pg_referral_code(PG_ID, "ABC123", "tok") is None
+    assert len(seen) == 2
+
+
 @pytest.mark.parametrize(
     "row, usable",
     [
         (pg_row(is_active=False), False),
         (pg_row(valid_to="2020-01-01T00:00:00Z"), False),
         (pg_row(valid_to="2999-01-01T00:00:00Z"), True),
+        # No offset: taken as UTC instead of failing to compare.
+        (pg_row(valid_to="2020-01-01T00:00:00"), False),
+        (pg_row(valid_to="2999-01-01"), True),
     ],
 )
 async def test_pg_code_usability(monkeypatch, row, usable):

@@ -366,13 +366,20 @@ async def fetch_tdei_dataset(
 
 
 def _parse_tdei_datetime(value: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp from TDEI; None when missing or unparseable."""
+    """Parse an ISO-8601 timestamp from TDEI; None when missing or unparseable.
+
+    A value without an offset (``2026-12-31T23:59:59`` or ``2026-12-31``) is
+    taken as UTC, so the result can always be compared with an aware datetime.
+    """
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 class TdeiReferralCode:
@@ -480,6 +487,7 @@ class TdeiProjectGroupReferralCode:
         )
 
 
+# @test: Test that fetch_tdei_pg_referral_code reads further pages when a full page doesn't contain the exact code, and stops at a short page
 # @test: Test that fetch_tdei_pg_referral_code returns the project group's code matching case-insensitively, None when the group has no such code, and 502 when TDEI is unreachable, refuses the caller, answers another status, or returns an unusable body
 async def fetch_tdei_pg_referral_code(
     project_group_id: str, code: str, bearer_token: str
@@ -488,10 +496,12 @@ async def fetch_tdei_pg_referral_code(
 
     This is the only TDEI call that says which project group a code belongs
     to. TDEI lets only that group's POCs (and TDEI admins) make it, so call
-    it with a POC's token. Its ``code`` filter is a partial match, so the exact
-    code is picked out here, case-insensitively as TDEI itself compares codes.
-    Returns None when the group has no such code. Raises 502 for any failure,
-    a 401/403 included: the caller has already been checked to be a POC.
+    it with a POC's token. Its ``code`` filter is a partial match (``TEAM1``
+    also finds ``TEAM10``), so pages are read until the exact code turns up or
+    a short page ends the list; the match is case-insensitive, as TDEI itself
+    compares codes. Returns None when the group has no such code. Raises 502
+    for any failure, a 401/403 included: the caller has already been checked
+    to be a POC.
     """
     if _tdei_client is None:  # pragma: no cover — lifespan should init this
         raise HTTPException(
@@ -499,55 +509,61 @@ async def fetch_tdei_pg_referral_code(
             detail="TDEI client is not initialised",
         )
 
-    try:
-        response = await _tdei_client.get(
-            f"project-group/{quote(project_group_id, safe='')}/referral-codes",
-            headers={"Authorization": f"Bearer {bearer_token}"},
-            params={"code": code, "page_no": 1, "page_size": 50},
-        )
-    except httpx.RequestError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Could not reach TDEI backend to look up the campaign",
-        ) from None
+    page_size = 50
+    page_no = 1
+    while True:
+        try:
+            response = await _tdei_client.get(
+                f"project-group/{quote(project_group_id, safe='')}/referral-codes",
+                headers={"Authorization": f"Bearer {bearer_token}"},
+                params={"code": code, "page_no": page_no, "page_size": page_size},
+            )
+        except httpx.RequestError:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not reach TDEI backend to look up the campaign",
+            ) from None
 
-    if response.status_code != 200:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                f"TDEI returned {response.status_code} listing the project "
-                "group's campaigns"
-            ),
-        )
+        if response.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    f"TDEI returned {response.status_code} listing the project "
+                    "group's campaigns"
+                ),
+            )
 
-    try:
-        body = response.json()
-    except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="TDEI returned a non-JSON body",
-        ) from None
+        try:
+            body = response.json()
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="TDEI returned a non-JSON body",
+            ) from None
 
-    rows = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(rows, list):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="TDEI returned an unexpected response shape for campaigns",
-        )
+        rows = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(rows, list):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="TDEI returned an unexpected response shape for campaigns",
+            )
 
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        if str(row.get("code") or "").upper() != code.upper():
-            continue
-        return TdeiProjectGroupReferralCode(
-            id=str(row.get("id") or ""),
-            code=str(row.get("code")),
-            name=str(row.get("name") or ""),
-            is_active=row.get("is_active") is True,
-            valid_to=_parse_tdei_datetime(row.get("valid_to")),
-        )
-    return None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("code") or "").upper() != code.upper():
+                continue
+            return TdeiProjectGroupReferralCode(
+                id=str(row.get("id") or ""),
+                code=str(row.get("code")),
+                name=str(row.get("name") or ""),
+                is_active=row.get("is_active") is True,
+                valid_to=_parse_tdei_datetime(row.get("valid_to")),
+            )
+
+        if len(rows) < page_size:
+            return None
+        page_no += 1
 
 
 # @test: Test that apply_tdei_referral_code posts with the user's token and returns on a true 200, raises 403 when TDEI answers 410, and 502 when TDEI is unreachable, rejects the token, answers another status, or answers anything but true

@@ -149,6 +149,10 @@ class WorkspaceTeamInvite(SQLModel):
 
 # @test: Test that a blank campaignCode is rejected
 class WorkspaceTeamJoin(SQLModel):
-    """Body of a Join Team request made from a team invite QR"""
+    """Body of a Join Team request.
 
-    campaignCode: str = Field(min_length=1)
+    ``campaignCode`` is sent when the user clicks Join Team on a team invite
+    QR. Without it (or with no body at all) the request is the plain self-join.
+    """
+
+    campaignCode: str | None = Field(default=None, min_length=1)
