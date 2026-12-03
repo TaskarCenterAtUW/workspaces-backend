@@ -308,18 +308,38 @@ async def test_pg_code_reads_further_pages(monkeypatch):
     assert [r.url.params["page_no"] for r in seen] == ["1", "2"]
 
 
-async def test_pg_code_stops_at_a_short_page(monkeypatch):
+async def test_pg_code_stops_at_an_empty_page(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.params["page_no"] == "1":
             rows = [pg_row(id=f"o{i}", code=f"ABC123{i}") for i in range(50)]
         else:
-            rows = [pg_row(id="last", code="ABC123X")]
+            rows = []
         return httpx.Response(200, json={"data": rows})
 
     seen = use_tdei(monkeypatch, handler)
 
     assert await sec.fetch_tdei_pg_referral_code(PG_ID, "ABC123", "tok") is None
-    assert len(seen) == 2
+    assert [r.url.params["page_no"] for r in seen] == ["1", "2"]
+
+
+async def test_pg_code_reads_past_short_pages(monkeypatch):
+    # TDEI capping page_size below 50 must not end the search early.
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params["page_no"]
+        if page == "1":
+            rows = [pg_row(id=f"o{i}", code=f"ABC123{i}") for i in range(10)]
+        elif page == "2":
+            rows = [pg_row()]
+        else:
+            rows = []
+        return httpx.Response(200, json={"data": rows})
+
+    seen = use_tdei(monkeypatch, handler)
+
+    found = await sec.fetch_tdei_pg_referral_code(PG_ID, "ABC123", "tok")
+
+    assert found is not None
+    assert [r.url.params["page_no"] for r in seen] == ["1", "2"]
 
 
 @pytest.mark.parametrize(

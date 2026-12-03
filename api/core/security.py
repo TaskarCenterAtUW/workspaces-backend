@@ -487,7 +487,7 @@ class TdeiProjectGroupReferralCode:
         )
 
 
-# @test: Test that fetch_tdei_pg_referral_code reads further pages when a full page doesn't contain the exact code, and stops at a short page
+# @test: Test that fetch_tdei_pg_referral_code reads further pages until it finds the exact code, and stops at an empty page
 # @test: Test that fetch_tdei_pg_referral_code returns the project group's code matching case-insensitively, None when the group has no such code, and 502 when TDEI is unreachable, refuses the caller, answers another status, or returns an unusable body
 async def fetch_tdei_pg_referral_code(
     project_group_id: str, code: str, bearer_token: str
@@ -498,7 +498,7 @@ async def fetch_tdei_pg_referral_code(
     to. TDEI lets only that group's POCs (and TDEI admins) make it, so call
     it with a POC's token. Its ``code`` filter is a partial match (``TEAM1``
     also finds ``TEAM10``), so pages are read until the exact code turns up or
-    a short page ends the list; the match is case-insensitive, as TDEI itself
+    an empty page ends the list; the match is case-insensitive, as TDEI itself
     compares codes. Returns None when the group has no such code. Raises 502
     for any failure, a 401/403 included: the caller has already been checked
     to be a POC.
@@ -561,7 +561,9 @@ async def fetch_tdei_pg_referral_code(
                 valid_to=_parse_tdei_datetime(row.get("valid_to")),
             )
 
-        if len(rows) < page_size:
+        # Stop on an empty page, not a short one: TDEI may cap page_size
+        # below what we ask for, and then every page would look short.
+        if not rows:
             return None
         page_no += 1
 
