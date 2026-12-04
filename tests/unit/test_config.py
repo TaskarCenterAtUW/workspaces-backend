@@ -36,6 +36,8 @@ def test_defaults_loaded_when_env_unset():
     assert s.WS_OSM_HOST == "http://osm-web"
     assert s.TDEI_OIDC_REALM == "tdei"
     assert s.WS_USER_INFO_CACHE_TTL_SECONDS == 15
+    assert s.WS_USER_INFO_SERVE_STALE_SECONDS == 300
+    assert s.WS_HTTP_KEEPALIVE_SECONDS == 60
     assert s.TASK_DATABASE_URL.startswith("postgresql+asyncpg://")
     assert s.OSM_DATABASE_URL.startswith("postgresql+asyncpg://")
 
@@ -46,6 +48,8 @@ def test_env_vars_override_members(monkeypatch):
     monkeypatch.setenv("WS_OSM_HOST", "http://osm.example")
     monkeypatch.setenv("SENTRY_DSN", "https://sentry.example/123")
     monkeypatch.setenv("WS_USER_INFO_CACHE_TTL_SECONDS", "30")
+    monkeypatch.setenv("WS_USER_INFO_SERVE_STALE_SECONDS", "0")
+    monkeypatch.setenv("WS_HTTP_KEEPALIVE_SECONDS", "20")
 
     s = Settings(_env_file=None)  # type: ignore[call-arg]  # pydantic-settings init kwarg
 
@@ -54,6 +58,8 @@ def test_env_vars_override_members(monkeypatch):
     assert s.WS_OSM_HOST == "http://osm.example"
     assert s.SENTRY_DSN == "https://sentry.example/123"
     assert s.WS_USER_INFO_CACHE_TTL_SECONDS == 30
+    assert s.WS_USER_INFO_SERVE_STALE_SECONDS == 0
+    assert s.WS_HTTP_KEEPALIVE_SECONDS == 20
 
 
 def test_cors_origins_parsed_from_json_env(monkeypatch):

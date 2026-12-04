@@ -26,6 +26,8 @@ from api.core.logging import get_logger, setup_logging
 from api.core.security import (
     UserInfo,
     close_tdei_client,
+    fetch_fresh_user_info,
+    http_limits,
     init_tdei_client,
     validate_token,
 )
@@ -90,6 +92,7 @@ def _require_osm_client() -> httpx.AsyncClient:
     return _osm_client
 
 
+# @test: The OSM proxy client keeps up to 50 idle connections for WS_HTTP_KEEPALIVE_SECONDS
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # only run migrations when not under test
@@ -102,6 +105,9 @@ async def lifespan(_app: FastAPI):
         base_url=settings.WS_OSM_HOST,
         # 2 hour timeout for long-running OSM imports:
         timeout=httpx.Timeout(connect=10, read=7200, write=7200, pool=10),
+        # Keep connections from one map view's burst of ~36 tile requests for
+        # the next, rather than reconnecting (TLS over the internet) each time.
+        limits=http_limits(max_keepalive_connections=50),
     )
     init_tdei_client()
     init_json_schema_client()
@@ -252,6 +258,7 @@ def get_workspace_repository(
 # @test: PUT /api/0.6/user/{auth_uid} is allowed only when auth_uid is the caller's own JWT sub, returning 403 otherwise
 # @test: Only the methods defined in the @app.api_route decorator are allowed to be proxied to the OSM service, and any other methods return a 405 Method Not Allowed error
 # @test: Any request with an X-Workspace header that does not match the user's accessible workspaces returns a 403 Forbidden error
+# @test: A request that validate_token answered from a stale user-info entry, and that would be refused (403), is re-checked on freshly fetched permissions and proxied if they allow it; a refusal on fresh permissions stands, and a refusal on a fresh entry or a 400 is not re-fetched
 # @test: Any request with a missing X-Workspace header that matches no TENANTLESS_ENDPOINTS entry returns a 400 Bad Request error
 # @test: An empty or whitespace-only X-Workspace header is a malformed value and returns 400, not 403
 # @test: The Authorization header sent upstream is always `Bearer <token>`, including when the caller authenticated with HTTP Basic, and replaces any client-supplied copy
@@ -539,6 +546,48 @@ async def capabilities(request: Request, workspace_id: int | None = None):
     )
 
 
+def _authorize_proxied(
+    user: UserInfo, workspace_id: int | None, method: str, proxied_path: str
+) -> None:
+    """Raise unless `user` may make this proxied request.
+
+    With a workspace, contributor access to it. Without one, the path must be
+    a TENANTLESS_ENDPOINTS entry (400 otherwise), checked by its own rule.
+    """
+    if workspace_id is not None:
+        if not user.isWorkspaceContributor(workspace_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this workspace",
+            )
+        return
+
+    # No tenant header. The path may still be a tenantless endpoint -- but
+    # those authorize against the id in the path rather than skipping the
+    # check entirely.
+    matched: tuple[TenantlessEndpoint, re.Match[str]] | None = None
+    for endpoint in TENANTLESS_ENDPOINTS:
+        if method not in endpoint.methods:
+            continue
+        path_match = endpoint.pattern.fullmatch(proxied_path)
+        if path_match is not None:
+            matched = (endpoint, path_match)
+            break
+
+    if matched is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No X-Workspace header supplied",
+        )
+
+    endpoint, path_match = matched
+    if not endpoint.authorize(user, path_match):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=endpoint.denial,
+        )
+
+
 @app.api_route(
     "/{full_path:path}",
     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"],
@@ -548,6 +597,7 @@ async def catch_all(
     current_user: UserInfo = Depends(validate_token),
     repository: WorkspaceRepository = Depends(get_workspace_repository),
     osm_session: AsyncSession = Depends(get_osm_session),
+    task_session: AsyncSession = Depends(get_task_session),
 ):
     """
     Catch-all route to proxy requests to the OSM service.
@@ -625,37 +675,19 @@ async def catch_all(
             )
         workspace_id = basic_workspace_id
 
-    if workspace_id is not None:
-        if not current_user.isWorkspaceContributor(workspace_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have access to this workspace",
-            )
-    else:
-        # No tenant header. The path may still be a tenantless endpoint -- but
-        # those authorize against the id in the path rather than skipping the
-        # check entirely.
-        matched: tuple[TenantlessEndpoint, re.Match[str]] | None = None
-        for endpoint in TENANTLESS_ENDPOINTS:
-            if request.method not in endpoint.methods:
-                continue
-            path_match = endpoint.pattern.fullmatch(proxied_path)
-            if path_match is not None:
-                matched = (endpoint, path_match)
-                break
-
-        if matched is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No X-Workspace header supplied",
-            )
-
-        endpoint, path_match = matched
-        if not endpoint.authorize(current_user, path_match):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=endpoint.denial,
-            )
+    try:
+        _authorize_proxied(current_user, workspace_id, request.method, proxied_path)
+    except HTTPException as refusal:
+        # validate_token may answer a proxied request from a stale cache entry,
+        # which can predate the user being added to a project group. A stale
+        # entry may grant access, never refuse it: re-check on fresh permissions.
+        stale = getattr(request.state, "user_info_stale", False)
+        if refusal.status_code != status.HTTP_403_FORBIDDEN or not stale:
+            raise
+        current_user = await fetch_fresh_user_info(
+            current_user.credentials, osm_session, task_session
+        )
+        _authorize_proxied(current_user, workspace_id, request.method, proxied_path)
 
     url = httpx.URL(path=proxied_path.strip(), query=request.url.query.encode("utf-8"))
 

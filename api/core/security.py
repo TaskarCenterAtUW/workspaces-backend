@@ -1,10 +1,14 @@
+import asyncio
 import base64
 import hashlib
 import re
 import secrets
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import StrEnum
+from typing import NamedTuple
 from urllib.parse import quote
 from uuid import UUID
 
@@ -18,7 +22,7 @@ from sqlalchemy import text
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from api.core.config import settings
-from api.core.database import get_osm_session, get_task_session
+from api.core.database import get_osm_session, get_task_session, osm_engine, task_engine
 from api.core.jwt import validate_and_decode_token
 from api.core.logging import get_logger
 from api.src.users.schemas import WorkspaceUserRoleType
@@ -29,7 +33,16 @@ from api.src.workspaces.schemas import WorkspaceType
 # @test: Test that the methods on the UserInfo class return the correct values for a given set of project groups and workspace roles
 # @test: Test that any failed network requests are handled gracefully
 # @test: Test that the caching mechanism works correctly and evicts entries when roles change
-# @test: Test that the configurable user-info cache TTL expires stale TDEI project-group roles and workspace access
+# @test: Test that with WS_USER_INFO_SERVE_STALE_SECONDS=0, a request after the user-info cache TTL waits for fresh TDEI project-group roles and workspace access
+# @test: Test that after the TTL but within WS_USER_INFO_SERVE_STALE_SECONDS, a proxied OSM request gets the cached entry at once, marked stale on request.state, and it is refreshed in the background (one refresh per burst), the refreshed roles applying from the next request; past that window the request waits for a fetch
+# @test: Test that an /api/v1/ request after the TTL always waits for fresh permissions, so a user just added to a project group sees it on that request
+# @test: Test that fetch_fresh_user_info returns freshly fetched permissions, joining a fetch already running for the user and token
+# @test: Test that a failed background refresh drops the stale entry, so the next request fetches in the foreground and gets the refusal itself
+# @test: Test that concurrent requests missing the cache for the same user and token share one TDEI fetch (and OSM token upsert), including its failure; and that a fetch finding an entry for the same token fetched within the TTL uses it
+# @test: Test that if the request running a shared fetch is cancelled, a request waiting on it runs the fetch itself rather than failing; and that cancelling a waiter leaves the fetch running
+# @test: Test that evict_user_from_cache during a fetch keeps that fetch's result out of the cache
+# @test: Test that close_tdei_client cancels background refreshes before closing the clients
+# @test: Test that the TDEI clients keep idle connections for WS_HTTP_KEEPALIVE_SECONDS
 # @test: Test that when WS_OSM_TOKEN_BRIDGE_ENABLED, a validated token is mirrored into oauth_access_tokens with the doorkeeper application + system-owner user + caller user auto-provisioned and expires_in from the JWT exp; and is a no-op when disabled
 # @test: Test that re-presenting a token reactivates its OSM row (revoked_at cleared, expiry refreshed) and that a rotated (superseded) token is revoked, both gated on WS_OSM_TOKEN_BRIDGE_ENABLED
 # @test: Test that every 401 from validate_token logs why the token was refused and its exp/jti, never the token itself, and at most once a minute per token
@@ -101,16 +114,59 @@ def _log_rejected_token(token: str, reason: str) -> None:
     )
 
 
-# TTL cache keyed by a user's OIDC subject. Evict entries when roles change. We
-# still validate the JWT signature and expiry on every request before reading a
-# cached record.
-_user_info_cache: cachetools.TTLCache[UUID, "UserInfo"] = cachetools.TTLCache(
-    maxsize=1000, ttl=settings.WS_USER_INFO_CACHE_TTL_SECONDS
+def _now() -> float:
+    """The cache's clock. Its own name so tests can move it without moving
+    asyncio's, which also reads time.monotonic()."""
+    return time.monotonic()
+
+
+class _CachedUser(NamedTuple):
+    info: "UserInfo"
+    fetched_at: float  # _now() when the fetch that produced `info` started
+
+
+# Keyed by a user's OIDC subject. An entry is fresh for
+# WS_USER_INFO_CACHE_TTL_SECONDS, then servable while it is refreshed in the
+# background until WS_USER_INFO_SERVE_STALE_SECONDS, after which the cache drops
+# it. Evict entries when roles change. We still validate the JWT signature and
+# expiry on every request before reading a cached record.
+_user_info_cache: cachetools.TTLCache[UUID, _CachedUser] = cachetools.TTLCache(
+    maxsize=1000,
+    ttl=max(
+        settings.WS_USER_INFO_CACHE_TTL_SECONDS,
+        settings.WS_USER_INFO_SERVE_STALE_SECONDS,
+    ),
+    timer=lambda: _now(),
 )  # type: ignore[assignment]  # cachetools ctor can't infer key/value types
+
+# Fetches of a user's permissions in progress, keyed by (user, token jti).
+# Requests that miss the cache together share one fetch instead of each calling
+# TDEI and upserting the OSM token: the editor loads a map view as ~30-36
+# parallel tile requests, and over HTTP/2 they all arrive at once (measured on
+# stage 2026-12-04: 32-36 simultaneous TDEI calls per cold pan).
+_inflight_fetches: dict[tuple[UUID, str], "asyncio.Future[UserInfo]"] = {}
+
+# Background refreshes of stale entries: the keys being refreshed (so a burst
+# starts one), and the tasks (so they aren't garbage-collected mid-run).
+_refreshing: set[tuple[UUID, str]] = set()
+_refresh_tasks: set["asyncio.Task[None]"] = set()
 
 # Shared HTTP client for TDEI backend calls. Initialized by main.py lifespan.
 _tdei_client: httpx.AsyncClient | None = None
 _tdei_api_client: httpx.AsyncClient | None = None
+
+
+def http_limits(max_keepalive_connections: int = 20) -> httpx.Limits:
+    """Connection-pool limits for clients that call our upstreams.
+
+    Only the keep-alive expiry differs from httpx's default; see
+    WS_HTTP_KEEPALIVE_SECONDS.
+    """
+    return httpx.Limits(
+        max_connections=100,
+        max_keepalive_connections=max_keepalive_connections,
+        keepalive_expiry=settings.WS_HTTP_KEEPALIVE_SECONDS,
+    )
 
 
 def init_tdei_client() -> None:
@@ -118,15 +174,22 @@ def init_tdei_client() -> None:
     _tdei_client = httpx.AsyncClient(
         base_url=settings.TDEI_BACKEND_URL,
         timeout=httpx.Timeout(connect=10, read=30, write=30, pool=10),
+        limits=http_limits(),
     )
     _tdei_api_client = httpx.AsyncClient(
         base_url=settings.TDEI_API_BACKEND_URL,
         timeout=httpx.Timeout(connect=10, read=30, write=30, pool=10),
+        limits=http_limits(),
     )
 
 
 async def close_tdei_client() -> None:
     global _tdei_client, _tdei_api_client
+    # Background refreshes use these clients; stop them first.
+    for task in list(_refresh_tasks):
+        task.cancel()
+    if _refresh_tasks:
+        await asyncio.gather(*_refresh_tasks, return_exceptions=True)
     if _tdei_client is not None:
         await _tdei_client.aclose()
         _tdei_client = None
@@ -663,8 +726,14 @@ def evict_user_from_cache(auth_uid: UUID) -> None:
 
     Call this after modifying a user's roles in the OSM DB to ensure the change
     takes effect on their next request rather than after the cache TTL expires.
+
+    Also forgets any fetch for the user already in progress, so its result --
+    which may have read the roles before the change -- is not cached, and the
+    next request starts a new fetch instead of joining it.
     """
     _user_info_cache.pop(auth_uid, None)
+    for key in [k for k in _inflight_fetches if k[0] == auth_uid]:
+        del _inflight_fetches[key]
 
 
 # Every Basic-auth rejection repeats this, because the field placement is the
@@ -1008,10 +1077,30 @@ def get_task_db_session(
 # @test: Test that TDEI project group role names are trimmed and lowercased, so "POC" or " poc " grant the same rights as "poc"
 
 
+def _may_serve_stale(path: str) -> bool:
+    """Whether a request may be answered from a stale cache entry.
+
+    Only proxied OSM traffic (`catch_all`): the editor's tile loads, where the
+    wait for TDEI was. The pages that show a user's project groups and
+    workspaces are under /api/v1/, and someone just added to a project group
+    must see it there on their first request after the TTL. On the proxy, a
+    refusal decided on a stale entry is re-checked on fresh permissions
+    (`fetch_fresh_user_info`), so serving stale only ever delays a removal.
+    """
+    return not path.startswith("/api/v1/")
+
+
+def _current_request(request: Request) -> Request:
+    """The request, as a dependency, so validate_token can take it after its
+    defaulted parameters."""
+    return request
+
+
 async def validate_token(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     osm_db_session: AsyncSession = Depends(get_osm_db_session),
     task_db_session: AsyncSession = Depends(get_task_db_session),
+    request: Request = Depends(_current_request),
 ) -> UserInfo:
     """
     Dependency that gets the current authenticated user from the TDEI/KeyCloak
@@ -1019,7 +1108,11 @@ async def validate_token(
 
     We validate the JWT's signature and expiry on every request. The expensive
     TDEI API and DB lookups are cached for the configured TTL and should be
-    evicted when a user's role changes via evict_user_from_cache().
+    evicted when a user's role changes via evict_user_from_cache(). After the
+    TTL, a proxied OSM request still gets the cached entry (up to
+    WS_USER_INFO_SERVE_STALE_SECONDS) while it is refreshed in the background,
+    marked with `request.state.user_info_stale`; see `_may_serve_stale`.
+    Concurrent requests that must wait for a fetch share one.
     """
     token = credentials.credentials
 
@@ -1046,16 +1139,30 @@ async def validate_token(
         _log_rejected_token(token, "sub claim is not a UUID")
         raise credentials_exception from None
 
+    current_jti: str = payload.get("jti", "")
+
     # Cache keyed by user UUID. If the token rotated (new "jti") since we
     # created the cache entry, evict it so we fetch fresh claims:
     #
-    if user_uuid in _user_info_cache:
-        cached = _user_info_cache[user_uuid]
-        current_jti = payload.get("jti", "")
-        if cached.token_jti == current_jti:
+    entry = _user_info_cache.get(user_uuid)
+    if entry is not None and entry.info.token_jti == current_jti:
+        age = _now() - entry.fetched_at
+        if age < settings.WS_USER_INFO_CACHE_TTL_SECONDS:
             logger.info("Token validation cache hit")
-            return cached
+            return entry.info
+        if age < settings.WS_USER_INFO_SERVE_STALE_SECONDS and _may_serve_stale(
+            request.url.path
+        ):
+            logger.info("Token validation cache hit (stale); refreshing")
+            _refresh_in_background(token, user_uuid, payload)
+            request.state.user_info_stale = True
+            return entry.info
+        # Too old to serve, or not a proxied request: wait for the refresh.
+    elif entry is not None:
         logger.info("Token validation cache miss: token rotated")
+        # pop, not del: a concurrent request with the same new token may have
+        # removed it while this one awaited below.
+        _user_info_cache.pop(user_uuid, None)
         # The old token is superseded; revoke its OSM row so it stops
         # authenticating against osm-rails/cgimap before its own exp.
         # TODO: this assumes a single active token per user. Truly concurrent
@@ -1063,16 +1170,151 @@ async def validate_token(
         # revokes the other session's OSM token and reactivates its own via the
         # DO UPDATE upsert. To support multi-session, track multiple active jtis
         # per user (cache + revoke set) instead of a single cached token.
-        await _revoke_osm_token(osm_db_session, cached.credentials)
-        del _user_info_cache[user_uuid]
+        await _revoke_osm_token(osm_db_session, entry.info.credentials)
 
-    # Cache miss: fetch TDEI roles and DB data:
-    user_info = await _validate_token_uncached(
-        token, user_uuid, payload, osm_db_session, task_db_session
+    # Cache miss: fetch TDEI roles and DB data, once for all requests waiting
+    # on the same user and token.
+    return await _fetch_user_info_once(
+        user_uuid,
+        current_jti,
+        lambda: _validate_token_uncached(
+            token, user_uuid, payload, osm_db_session, task_db_session
+        ),
     )
-    _user_info_cache[user_uuid] = user_info
 
-    return user_info
+
+async def fetch_fresh_user_info(
+    token: str, osm_db_session: AsyncSession, task_db_session: AsyncSession
+) -> UserInfo:
+    """Permissions fetched now, for a request served a stale entry that would
+    refuse it: the user may have just been added to the project group.
+
+    Joins a fetch already running for the user and token -- usually the
+    background refresh that serving the stale entry started -- since that
+    began after the stale entry was found.
+    """
+    payload = validate_and_decode_token(token)
+    user_uuid = UUID(payload["sub"])
+    return await _fetch_user_info_once(
+        user_uuid,
+        payload.get("jti", ""),
+        lambda: _validate_token_uncached(
+            token, user_uuid, payload, osm_db_session, task_db_session
+        ),
+    )
+
+
+async def _fetch_user_info_once(
+    user_uuid: UUID, jti: str, fetch: Callable[[], Awaitable[UserInfo]]
+) -> UserInfo:
+    """Run `fetch`, or join one already running for this user and token, or
+    use an entry fetched within the TTL.
+
+    The first request to miss runs the fetch on its own DB sessions; the rest
+    await its result, or its exception (a TDEI refusal is the same refusal for
+    all of them). If that first request is cancelled -- the editor aborts tile
+    requests when the view moves on -- a waiting request runs the fetch itself
+    rather than failing with it.
+    """
+    key = (user_uuid, jti)
+    while True:
+        # Another request may have just finished a fetch -- e.g. a background
+        # refresh that completed before the proxy re-checked a stale refusal.
+        entry = _user_info_cache.get(user_uuid)
+        if (
+            entry is not None
+            and entry.info.token_jti == jti
+            and _now() - entry.fetched_at < settings.WS_USER_INFO_CACHE_TTL_SECONDS
+        ):
+            return entry.info
+        pending = _inflight_fetches.get(key)
+        if pending is None:
+            return await _run_fetch(key, fetch)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if pending.cancelled() and not (task and task.cancelling()):
+                continue  # the request running it went away; take over
+            raise
+
+
+async def _run_fetch(
+    key: tuple[UUID, str], fetch: Callable[[], Awaitable[UserInfo]]
+) -> UserInfo:
+    future: asyncio.Future[UserInfo] = asyncio.get_running_loop().create_future()
+    _inflight_fetches[key] = future
+    started = _now()
+    try:
+        info = await fetch()
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
+    except BaseException as exc:
+        future.set_exception(exc)
+        future.exception()  # retrieved, so a fetch nobody joined logs no warning
+        raise
+    else:
+        future.set_result(info)
+        # evict_user_from_cache() deregisters the fetch when the user's roles
+        # change mid-fetch; its result may predate the change, so don't cache it.
+        if _inflight_fetches.get(key) is future:
+            _user_info_cache[key[0]] = _CachedUser(info, started)
+        return info
+    finally:
+        if _inflight_fetches.get(key) is future:
+            del _inflight_fetches[key]
+
+
+@asynccontextmanager
+async def _background_sessions() -> AsyncIterator[tuple[AsyncSession, AsyncSession]]:
+    """(osm, task) sessions for a background refresh.
+
+    Not the request's: those close when its response is sent, which is before
+    a background refresh finishes.
+    """
+    # Same settings as database.py's session factories, built directly because
+    # those are typed as returning sync Sessions.
+    async with (
+        AsyncSession(osm_engine, expire_on_commit=False) as osm,
+        AsyncSession(task_engine, expire_on_commit=False) as task,
+    ):
+        yield osm, task
+
+
+def _refresh_in_background(token: str, user_uuid: UUID, payload: dict) -> None:
+    """Start refreshing a stale cache entry, unless a refresh is under way."""
+    key = (user_uuid, payload.get("jti", ""))
+    if key in _refreshing or key in _inflight_fetches:
+        return
+    _refreshing.add(key)
+    task = asyncio.create_task(_refresh(token, user_uuid, payload))
+    _refresh_tasks.add(task)
+
+    def _done(t: "asyncio.Task[None]") -> None:
+        _refresh_tasks.discard(t)
+        _refreshing.discard(key)
+
+    task.add_done_callback(_done)
+
+
+async def _refresh(token: str, user_uuid: UUID, payload: dict) -> None:
+    try:
+        async with _background_sessions() as (osm, task):
+            await _fetch_user_info_once(
+                user_uuid,
+                payload.get("jti", ""),
+                lambda: _validate_token_uncached(token, user_uuid, payload, osm, task),
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        # TDEI refused the token, or something failed. Stop serving the stale
+        # entry, so the user's next request fetches in the foreground and gets
+        # the real answer (a 401, or the error) itself.
+        _user_info_cache.pop(user_uuid, None)
+        detail = e.detail if isinstance(e, HTTPException) else repr(e)
+        logger.warning(f"Background refresh of user {user_uuid} failed: {detail}")
 
 
 # What OSM's ``User`` model (workspaces-openstreetmap-website,
