@@ -9,6 +9,7 @@ Covers the @test comments in api/main.py:
   header, but still authorize against the id in the path
 - only the decorator's methods are proxied (others -> 405)
 - X-Workspace not in the user's accessible workspaces -> 403
+- a 403 decided on a stale user-info entry is re-checked on fresh permissions
 - a workspace id in the HTTP Basic username selects the workspace
 - missing X-Workspace and no bypass -> 400
 - Host / X-Real-IP / X-Forwarded-* are set correctly upstream
@@ -100,6 +101,111 @@ async def test_workspace_header_without_access_returns_403(client, login, mock_o
     login(factories.make_user_info(accessible_workspace_ids={}))
     response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
     assert response.status_code == 403
+
+
+@pytest.fixture
+def login_stale(app):
+    """Authenticate as `validate_token` does when it serves a stale cache entry."""
+
+    def _login(user_info):
+        async def _validate(request: Request):
+            request.state.user_info_stale = True
+            return user_info
+
+        app.dependency_overrides[validate_token] = _validate
+        return user_info
+
+    return _login
+
+
+@pytest.fixture
+def fresh_permissions(monkeypatch):
+    """Replace the fresh re-fetch with `user_info`; records the tokens it got."""
+    calls: list[str] = []
+
+    def _set(user_info):
+        async def _fetch(token, _osm, _task):
+            calls.append(token)
+            return user_info
+
+        monkeypatch.setattr(api.main, "fetch_fresh_user_info", _fetch)
+        return calls
+
+    return _set
+
+
+async def test_stale_refusal_is_rechecked_on_fresh_permissions(
+    client, login_stale, fresh_permissions, mock_osm
+):
+    """Added to the project group since the cached entry: proxied, not refused."""
+    stale = login_stale(factories.make_user_info(accessible_workspace_ids={}))
+    calls = fresh_permissions(
+        factories.make_user_info(accessible_workspace_ids={"pg": [1]})
+    )
+
+    response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
+
+    assert response.status_code == 200
+    assert calls == [stale.credentials]
+    assert mock_osm.last_request.headers["X-Workspace"] == "1"
+
+
+async def test_stale_refusal_stands_when_fresh_permissions_refuse(
+    client, login_stale, fresh_permissions, mock_osm
+):
+    login_stale(factories.make_user_info(accessible_workspace_ids={}))
+    calls = fresh_permissions(factories.make_user_info(accessible_workspace_ids={}))
+
+    response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
+
+    assert response.status_code == 403
+    assert len(calls) == 1
+    assert mock_osm.last_request is None
+
+
+async def test_refusal_on_a_fresh_entry_is_not_refetched(
+    client, login, fresh_permissions, mock_osm
+):
+    login(factories.make_user_info(accessible_workspace_ids={}))
+    calls = fresh_permissions(
+        factories.make_user_info(accessible_workspace_ids={"pg": [1]})
+    )
+
+    response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
+
+    assert response.status_code == 403
+    assert calls == []
+
+
+async def test_stale_entry_bad_request_is_not_refetched(
+    client, login_stale, fresh_permissions, mock_osm
+):
+    login_stale(factories.make_user_info(accessible_workspace_ids={"pg": [1]}))
+    calls = fresh_permissions(factories.make_user_info())
+
+    response = await client.get("/api/0.6/map")  # no workspace: 400, not 403
+
+    assert response.status_code == 400
+    assert calls == []
+
+
+async def test_stale_tenantless_refusal_is_rechecked(
+    client, login_stale, fresh_permissions, mock_osm
+):
+    """Made a lead (POC) since the cached entry: may now create the schema."""
+    login_stale(factories.make_user_info(accessible_workspace_ids={}))
+    calls = fresh_permissions(
+        factories.make_user_info(
+            project_group_ids=["pg"],
+            poc_group_ids=("pg",),
+            accessible_workspace_ids={"pg": [7]},
+        )
+    )
+
+    response = await client.put("/api/0.6/workspaces/7")
+
+    assert response.status_code == 200
+    assert len(calls) == 1
 
 
 async def test_non_integer_workspace_header_returns_400(client, login, mock_osm):
