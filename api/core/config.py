@@ -40,9 +40,32 @@ class Settings(BaseSettings):
 
     # How long fetched TDEI project-group and workspace permissions remain
     # cached. Project-group assignments happen outside this service and cannot
-    # explicitly evict the affected user, so those changes may take up to this
-    # many seconds to become visible.
+    # explicitly evict the affected user, so those changes are picked up only
+    # when a request finds the entry older than this (and, while serving stale,
+    # from the request after that one).
     WS_USER_INFO_CACHE_TTL_SECONDS: int = 15
+
+    # How long after it was fetched a user's cached permissions may still be
+    # served, to requests proxied to OSM only, while a fresh copy is fetched in
+    # the background. Without it, the first requests after every TTL expiry
+    # wait for TDEI (~400 ms on stage), which is the first tile load of nearly
+    # every pan in the editor. A stale entry can only grant: a request it would
+    # refuse is re-checked on fresh permissions, so a user just added to a
+    # project group is never turned away. The cost: a user just removed from
+    # one can keep access to its workspaces' map data for up to this long.
+    # /api/v1/ always waits for the refresh. Roles this service changes are
+    # unaffected (`evict_user_from_cache` drops the entry). 0 turns it off.
+    WS_USER_INFO_SERVE_STALE_SECONDS: int = 300
+
+    # How long an idle connection to an upstream (the OSM gateway, TDEI) is kept
+    # for reuse. httpx's default is 5 s, so a pause of a few seconds meant a new
+    # TCP + TLS handshake over the internet for the next request. Keep this
+    # below the upstreams' own idle timeouts, or a request can be sent on a
+    # connection the server is closing. Measured 2026-12-04: the stage gateway's
+    # ingress kept idle connections open for 235 s+, portal-api-stage.tdei.us
+    # closed them between 120 and 180 s, and Azure drops idle outbound App
+    # Service connections after ~4 minutes.
+    WS_HTTP_KEEPALIVE_SECONDS: float = 60
 
     DEBUG: bool = False
 
