@@ -10,6 +10,7 @@ Covers the @test comments on the module / UserInfo / validate_token:
 
 import asyncio
 from base64 import b64encode
+from contextlib import asynccontextmanager
 from typing import cast
 from uuid import UUID
 
@@ -28,15 +29,29 @@ from tests.support import factories, fakes
 USER_ID = "22222222-2222-2222-2222-222222222222"
 
 
+def _reset_cache_state():
+    sec._user_info_cache.clear()
+    sec._inflight_fetches.clear()
+    sec._refreshing.clear()
+
+
 @pytest.fixture(autouse=True)
-def clear_cache():
-    sec._user_info_cache.clear()
+async def clear_cache():
+    _reset_cache_state()
     yield
-    sec._user_info_cache.clear()
+    for task in list(sec._refresh_tasks):
+        task.cancel()
+    await asyncio.gather(*sec._refresh_tasks, return_exceptions=True)
+    _reset_cache_state()
 
 
 def _creds(token="tok"):
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+
+
+def _req(path="/api/0.6/map.json"):
+    """The request validate_token runs for: a proxied OSM path unless given."""
+    return Request({"type": "http", "headers": [], "method": "GET", "path": path})
 
 
 class _FakeResp:
@@ -116,6 +131,7 @@ async def _run_validate(monkeypatch, *, payload, tdei, task, osm):
         _creds(),
         cast(AsyncSession, osm),
         cast(AsyncSession, task),
+        _req(),
     )
 
 
@@ -198,6 +214,7 @@ async def test_malformed_token_returns_401(monkeypatch):
             _creds(),
             cast(AsyncSession, fakes.FakeSession()),
             cast(AsyncSession, fakes.FakeSession()),
+            _req(),
         )
     assert exc.value.status_code == 401
 
@@ -209,6 +226,7 @@ async def test_missing_sub_returns_401(monkeypatch):
             _creds(),
             cast(AsyncSession, fakes.FakeSession()),
             cast(AsyncSession, fakes.FakeSession()),
+            _req(),
         )
     assert exc.value.status_code == 401
 
@@ -222,6 +240,7 @@ async def test_invalid_uuid_sub_returns_401(monkeypatch):
             _creds(),
             cast(AsyncSession, fakes.FakeSession()),
             cast(AsyncSession, fakes.FakeSession()),
+            _req(),
         )
     assert exc.value.status_code == 401
 
@@ -287,6 +306,7 @@ async def _refuse(token):
             _creds(token),
             cast(AsyncSession, fakes.FakeSession()),
             cast(AsyncSession, fakes.FakeSession()),
+            _req(),
         )
     assert exc.value.status_code == 401
 
@@ -429,6 +449,7 @@ async def test_cache_hit_skips_refetch(monkeypatch):
         _creds(),
         cast(AsyncSession, fakes.FakeSession()),
         cast(AsyncSession, fakes.FakeSession()),
+        _req(),
     )
     assert info.user_uuid == UUID(USER_ID)
 
@@ -470,12 +491,10 @@ async def test_cache_evicts_on_token_rotation(monkeypatch):
 
 
 async def test_expired_cache_reloads_same_token_project_group_access(monkeypatch):
+    """With serving stale off, a request after the TTL waits for fresh roles."""
     pg_id = "pg-1"
-    monkeypatch.setattr(
-        sec,
-        "_user_info_cache",
-        sec.cachetools.TTLCache(maxsize=1000, ttl=0.001),
-    )
+    clock = _use_clock(monkeypatch)
+    monkeypatch.setattr(sec.settings, "WS_USER_INFO_SERVE_STALE_SECONDS", 0)
 
     await _run_validate(
         monkeypatch,
@@ -484,7 +503,7 @@ async def test_expired_cache_reloads_same_token_project_group_access(monkeypatch
         task=fakes.FakeSession(fakes.mappings()),
         osm=fakes.FakeSession(fakes.mappings()),
     )
-    await asyncio.sleep(0.01)
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
 
     monkeypatch.setattr(
         sec,
@@ -519,7 +538,7 @@ async def test_expired_cache_reloads_same_token_project_group_access(monkeypatch
 def test_evict_user_from_cache_removes_entry():
     uid = UUID(USER_ID)
     sentinel = factories.make_user_info(user_id=USER_ID)
-    sec._user_info_cache[uid] = sentinel
+    sec._user_info_cache[uid] = sec._CachedUser(sentinel, sec._now())
     assert uid in sec._user_info_cache
 
     sec.evict_user_from_cache(uid)
@@ -527,6 +546,424 @@ def test_evict_user_from_cache_removes_entry():
 
     # Evicting an absent key is a no-op (no KeyError).
     sec.evict_user_from_cache(uid)
+
+
+# --- serving stale entries; one fetch per user and token --------------------
+
+
+def _use_clock(monkeypatch, start=1000.0):
+    """Drive the cache's clock by hand. Returns a one-element list to advance."""
+    clock = [start]
+    monkeypatch.setattr(sec, "_now", lambda: clock[0])
+    return clock
+
+
+def _pg_rows(role="poc", pg_id="pg-1"):
+    return [
+        {"tdei_project_group_id": pg_id, "project_group_name": "PG", "roles": [role]}
+    ]
+
+
+class _GatedTdeiClient:
+    """Answers each GET after `release` is set, counting calls.
+
+    `answers` are returned in order (the last one repeats); an Exception
+    instance is raised instead of returned.
+    """
+
+    def __init__(self, *answers):
+        self.calls = 0
+        self.called = asyncio.Event()
+        self.release = asyncio.Event()
+        self._answers = list(answers)
+
+    async def get(self, *args, **kwargs):
+        self.calls += 1
+        self.called.set()
+        await self.release.wait()
+        answer = self._answers[min(self.calls, len(self._answers)) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def aclose(self):
+        pass
+
+
+def _validate_with(monkeypatch, payload, request=None):
+    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: payload)
+    return sec.validate_token(
+        _creds(),
+        cast(AsyncSession, fakes.FakeSession(fakes.mappings())),
+        cast(AsyncSession, fakes.FakeSession(fakes.mappings())),
+        request or _req(),
+    )
+
+
+def _is_marked_stale(request) -> bool:
+    return getattr(request.state, "user_info_stale", False)
+
+
+def _use_background_sessions(monkeypatch):
+    """Give background refreshes fake sessions instead of real databases."""
+
+    @asynccontextmanager
+    async def fake_sessions():
+        yield fakes.FakeSession(fakes.mappings()), fakes.FakeSession(fakes.mappings())
+
+    monkeypatch.setattr(sec, "_background_sessions", fake_sessions)
+
+
+async def _finish_background_refreshes():
+    await asyncio.gather(*sec._refresh_tasks)
+
+
+async def test_stale_entry_is_served_while_refreshed_in_background(monkeypatch):
+    clock = _use_clock(monkeypatch)
+    _use_background_sessions(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    # Past the TTL, inside the stale window. TDEI now reports a new group, but
+    # its answer is held until the stale entry has been returned.
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+
+    request = _req()
+    stale = await _validate_with(monkeypatch, payload, request)
+    assert stale.getProjectGroupIds() == []
+    assert _is_marked_stale(request)  # so the proxy re-checks any refusal
+    assert len(sec._refresh_tasks) == 1
+
+    # A second request in the same burst neither waits nor starts another.
+    again = await _validate_with(monkeypatch, payload)
+    assert again is stale
+    assert len(sec._refresh_tasks) == 1
+
+    tdei.release.set()
+    await _finish_background_refreshes()
+    assert tdei.calls == 1
+
+    request = _req()
+    fresh = await _validate_with(monkeypatch, payload, request)
+    assert fresh.getProjectGroupIds() == ["pg-1"]
+    assert not _is_marked_stale(request)
+
+
+async def test_api_v1_request_waits_for_fresh_permissions_after_the_ttl(monkeypatch):
+    """Someone just added to a project group must see it on the workspace pages."""
+    clock = _use_clock(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    # Inside the stale window, but not a proxied request.
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
+    monkeypatch.setattr(
+        sec, "_tdei_client", _FakeTdeiClient(_FakeResp(200, _pg_rows()))
+    )
+    request = _req("/api/v1/workspaces/mine")
+    info = await _validate_with(monkeypatch, payload, request)
+
+    assert info.getProjectGroupIds() == ["pg-1"]
+    assert not _is_marked_stale(request)
+    assert not sec._refresh_tasks
+
+
+async def test_fetch_fresh_user_info_returns_fresh_permissions(monkeypatch):
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", lambda _t: {"sub": USER_ID, "jti": "j1"}
+    )
+    monkeypatch.setattr(
+        sec, "_tdei_client", _FakeTdeiClient(_FakeResp(200, _pg_rows()))
+    )
+
+    info = await sec.fetch_fresh_user_info(
+        "tok",
+        cast(AsyncSession, fakes.FakeSession(fakes.mappings())),
+        cast(AsyncSession, fakes.FakeSession(fakes.mappings())),
+    )
+
+    assert info.getProjectGroupIds() == ["pg-1"]
+    assert sec._user_info_cache[UUID(USER_ID)].info is info
+
+
+async def test_a_fetch_uses_an_entry_fetched_within_the_ttl(monkeypatch):
+    """E.g. a background refresh finished just before the proxy's re-check."""
+    clock = _use_clock(monkeypatch)
+    info = factories.make_user_info(user_id=USER_ID)
+    info.token_jti = "j1"
+    sec._user_info_cache[UUID(USER_ID)] = sec._CachedUser(info, clock[0] - 1)
+
+    async def must_not_fetch():
+        raise AssertionError("fetched although a fresh entry was cached")
+
+    assert await sec._fetch_user_info_once(UUID(USER_ID), "j1", must_not_fetch) is info
+
+    # Not for another token, or once the entry is past the TTL.
+    fetched = factories.make_user_info(user_id=USER_ID)
+
+    async def fetch():
+        return fetched
+
+    assert await sec._fetch_user_info_once(UUID(USER_ID), "j2", fetch) is fetched
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS
+    sec._user_info_cache[UUID(USER_ID)] = sec._CachedUser(info, clock[0] - 20)
+    assert await sec._fetch_user_info_once(UUID(USER_ID), "j1", fetch) is fetched
+
+
+async def test_fetch_fresh_user_info_joins_a_running_fetch(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    running = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await tdei.called.wait()
+    joined = asyncio.create_task(
+        sec.fetch_fresh_user_info(
+            "tok",
+            cast(AsyncSession, fakes.FakeSession()),
+            cast(AsyncSession, fakes.FakeSession()),
+        )
+    )
+    await asyncio.sleep(0)
+    tdei.release.set()
+
+    assert await joined is await running
+    assert tdei.calls == 1
+
+
+async def test_entry_past_the_stale_window_waits_for_a_fetch(monkeypatch):
+    clock = _use_clock(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    clock[0] += sec.settings.WS_USER_INFO_SERVE_STALE_SECONDS + 1
+    monkeypatch.setattr(
+        sec, "_tdei_client", _FakeTdeiClient(_FakeResp(200, _pg_rows()))
+    )
+
+    info = await _validate_with(monkeypatch, payload)
+    assert info.getProjectGroupIds() == ["pg-1"]
+    assert not sec._refresh_tasks
+
+
+async def test_failed_background_refresh_drops_the_stale_entry(monkeypatch):
+    clock = _use_clock(monkeypatch)
+    _use_background_sessions(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    # TDEI now refuses the token (e.g. the session was revoked).
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
+    monkeypatch.setattr(sec, "_tdei_client", _FakeTdeiClient(_FakeResp(401, None)))
+
+    await _validate_with(monkeypatch, payload)  # stale entry, refresh started
+    await _finish_background_refreshes()
+    assert UUID(USER_ID) not in sec._user_info_cache
+
+    # The next request fetches in the foreground and gets the refusal itself.
+    with pytest.raises(HTTPException) as exc:
+        await _validate_with(monkeypatch, payload)
+    assert exc.value.status_code == 401
+
+
+async def test_concurrent_misses_share_one_fetch(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    requests = [
+        asyncio.create_task(_validate_with(monkeypatch, payload)) for _ in range(5)
+    ]
+    await tdei.called.wait()
+    await asyncio.sleep(0)  # let the other four reach the shared fetch
+    tdei.release.set()
+    results = await asyncio.gather(*requests)
+
+    assert tdei.calls == 1
+    assert all(r is results[0] for r in results)
+    assert results[0].getProjectGroupIds() == ["pg-1"]
+    assert sec._user_info_cache[UUID(USER_ID)].info is results[0]
+    assert not sec._inflight_fetches
+
+
+async def test_concurrent_misses_share_the_fetch_failure(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(403, None))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    requests = [
+        asyncio.create_task(_validate_with(monkeypatch, payload)) for _ in range(5)
+    ]
+    await tdei.called.wait()
+    await asyncio.sleep(0)
+    tdei.release.set()
+    results = await asyncio.gather(*requests, return_exceptions=True)
+
+    assert tdei.calls == 1
+    assert all(isinstance(r, HTTPException) and r.status_code == 401 for r in results)
+    assert UUID(USER_ID) not in sec._user_info_cache
+    assert not sec._inflight_fetches
+
+
+async def test_waiter_takes_over_when_the_fetching_request_is_cancelled(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    first = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await tdei.called.wait()
+    waiter = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await asyncio.sleep(0)  # waiter is now awaiting the shared fetch
+
+    first.cancel()  # the editor aborted that tile request
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    tdei.release.set()
+    info = await waiter
+    assert info.getProjectGroupIds() == ["pg-1"]
+    assert tdei.calls == 2  # the waiter ran its own fetch
+
+
+async def test_cancelling_a_waiter_leaves_the_shared_fetch_running(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    first = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await tdei.called.wait()
+    waiter = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await asyncio.sleep(0)
+
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    tdei.release.set()
+    info = await first
+    assert info.getProjectGroupIds() == ["pg-1"]
+    assert tdei.calls == 1
+
+
+async def test_eviction_during_a_fetch_keeps_its_result_out_of_the_cache(monkeypatch):
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    payload = {"sub": USER_ID, "jti": "j1"}
+
+    request = asyncio.create_task(_validate_with(monkeypatch, payload))
+    await tdei.called.wait()
+    # A workspace role changes while that fetch is reading the old roles.
+    sec.evict_user_from_cache(UUID(USER_ID))
+    assert not sec._inflight_fetches
+
+    tdei.release.set()
+    await request  # the request itself still gets its answer
+    assert UUID(USER_ID) not in sec._user_info_cache
+
+
+async def test_close_tdei_client_cancels_background_refreshes(monkeypatch):
+    clock = _use_clock(monkeypatch)
+    _use_background_sessions(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
+    tdei = _GatedTdeiClient(_FakeResp(200, _pg_rows()))  # never released
+    monkeypatch.setattr(sec, "_tdei_client", tdei)
+    await _validate_with(monkeypatch, payload)
+    await tdei.called.wait()
+    refresh = next(iter(sec._refresh_tasks))
+
+    await sec.close_tdei_client()
+
+    assert refresh.cancelled()
+    assert not sec._refresh_tasks
+    assert sec._tdei_client is None
+
+
+async def test_background_refresh_opens_its_own_sessions(monkeypatch):
+    """Not the request's: those close when its response is sent."""
+    events: list[tuple[str, object]] = []
+    created: list[tuple[object, dict]] = []
+
+    class RecordingSession:
+        def __init__(self, bind, **kwargs):
+            self.bind = bind
+            created.append((bind, kwargs))
+
+        async def __aenter__(self):
+            events.append(("open", self.bind))
+            return self
+
+        async def __aexit__(self, *exc):
+            events.append(("close", self.bind))
+
+    monkeypatch.setattr(sec, "AsyncSession", RecordingSession)
+
+    async with sec._background_sessions():
+        pass
+    assert created == [
+        (sec.osm_engine, {"expire_on_commit": False}),
+        (sec.task_engine, {"expire_on_commit": False}),
+    ]
+    assert events == [
+        ("open", sec.osm_engine),
+        ("open", sec.task_engine),
+        ("close", sec.task_engine),
+        ("close", sec.osm_engine),
+    ]
+
+
+def test_tdei_clients_keep_idle_connections_for_the_configured_time(monkeypatch):
+    made: list[dict] = []
+
+    class Recording(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            made.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(sec.httpx, "AsyncClient", Recording)
+    monkeypatch.setattr(sec.settings, "WS_HTTP_KEEPALIVE_SECONDS", 42.0)
+    monkeypatch.setattr(sec, "_tdei_client", None)
+    monkeypatch.setattr(sec, "_tdei_api_client", None)
+
+    sec.init_tdei_client()
+
+    assert len(made) == 2
+    assert all(kw["limits"].keepalive_expiry == 42.0 for kw in made)
 
 
 # --- TDEIHTTPBearer: Bearer or Basic ---------------------------------------
@@ -747,7 +1184,7 @@ async def test_basic_auth_yields_a_fully_populated_user_info(monkeypatch):
     creds = await sec.security(_request_with_auth(_basic("1", "the.jwt.here")))
     assert creds is not None
     info = await sec.validate_token(
-        creds, cast(AsyncSession, osm), cast(AsyncSession, task)
+        creds, cast(AsyncSession, osm), cast(AsyncSession, task), _req()
     )
 
     # The username field was what got JWT-decoded.
