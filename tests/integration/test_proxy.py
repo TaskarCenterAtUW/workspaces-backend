@@ -966,3 +966,46 @@ async def test_a_failed_drop_does_not_fail_the_create(
     response = await client.put("/api/0.6/workspaces/123")
 
     assert response.status_code == 200
+
+
+# --- Server-Timing ---------------------------------------------------------
+
+
+def _timing_names(header):
+    return [part.split(";")[0].strip() for part in header.split(",")]
+
+
+async def test_proxied_response_reports_its_phases(client, login, mock_osm, caplog):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [1]}))
+
+    with caplog.at_level("INFO"):
+        response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
+
+    assert response.status_code == 200
+    # The mock transport emits no connection events, so no pool/connect phase.
+    assert _timing_names(response.headers["server-timing"]) == [
+        "deps",
+        "app",
+        "upstream",
+        "total",
+    ]
+    (line,) = [
+        r.getMessage() for r in caplog.records if "sent successfully" in r.getMessage()
+    ]
+    assert "(deps=" in line and "upstream=" in line and "total=" in line
+
+
+async def test_server_timing_from_the_gateway_is_kept(client, login, monkeypatch):
+    install_osm(
+        monkeypatch,
+        lambda req: (
+            200,
+            {"content-type": "text/xml", "Server-Timing": "cgimap;dur=12"},
+            b"<osm/>",
+        ),
+    )
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [1]}))
+
+    response = await client.get("/api/0.6/map", headers={"X-Workspace": "1"})
+
+    assert response.headers["server-timing"].startswith("cgimap;dur=12, deps;dur=")
