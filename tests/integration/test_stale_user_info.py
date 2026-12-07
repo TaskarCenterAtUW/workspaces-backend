@@ -8,6 +8,7 @@ would refuse on it, re-checks on fresh permissions, and proxies the request.
 
 import asyncio
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -56,7 +57,9 @@ async def test_user_added_to_a_group_is_proxied_despite_a_stale_entry(
     clock = [1000.0]
     monkeypatch.setattr(sec, "_now", lambda: clock[0])
     monkeypatch.setattr(
-        sec, "validate_and_decode_token", lambda _t: {"sub": USER_ID, "jti": "j1"}
+        sec,
+        "validate_and_decode_token",
+        AsyncMock(return_value={"sub": USER_ID, "jti": "j1"}),
     )
     tdei = _TdeiNowListsTheGroup()
     monkeypatch.setattr(sec, "_tdei_client", tdei)
