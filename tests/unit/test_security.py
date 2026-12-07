@@ -9,6 +9,7 @@ Covers the @test comments on the module / UserInfo / validate_token:
 """
 
 import asyncio
+import logging
 from base64 import b64encode
 from contextlib import asynccontextmanager
 from typing import cast
@@ -759,6 +760,40 @@ async def test_fetch_fresh_user_info_joins_a_running_fetch(monkeypatch):
 
     assert await joined is await running
     assert tdei.calls == 1
+
+
+async def test_a_fresh_cache_hit_logs_at_debug_and_a_stale_hit_at_info(
+    monkeypatch, caplog
+):
+    clock = _use_clock(monkeypatch)
+    _use_background_sessions(monkeypatch)
+    payload = {"sub": USER_ID, "jti": "j1"}
+    await _run_validate(
+        monkeypatch,
+        payload=payload,
+        tdei=_FakeTdeiClient(_FakeResp(200, [])),
+        task=fakes.FakeSession(fakes.mappings()),
+        osm=fakes.FakeSession(fakes.mappings()),
+    )
+
+    def cache_hits():
+        return [
+            (r.levelno, r.getMessage())
+            for r in caplog.records
+            if "cache hit" in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.DEBUG, logger="api.core.security"):
+        await _validate_with(monkeypatch, payload)
+        assert cache_hits() == [(logging.DEBUG, "Token validation cache hit")]
+
+        caplog.clear()
+        clock[0] += sec.settings.WS_USER_INFO_CACHE_TTL_SECONDS + 1
+        await _validate_with(monkeypatch, payload)
+        await _finish_background_refreshes()
+        assert cache_hits() == [
+            (logging.INFO, "Token validation cache hit (stale); refreshing")
+        ]
 
 
 async def test_entry_past_the_stale_window_waits_for_a_fetch(monkeypatch):
