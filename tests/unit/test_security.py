@@ -12,6 +12,7 @@ import asyncio
 from base64 import b64encode
 from contextlib import asynccontextmanager
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
@@ -125,7 +126,9 @@ def test_tdei_role_enum_values():
 
 
 async def _run_validate(monkeypatch, *, payload, tdei, task, osm):
-    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: payload)
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", AsyncMock(return_value=payload)
+    )
     monkeypatch.setattr(sec, "_tdei_client", tdei)
     return await sec.validate_token(
         _creds(),
@@ -205,7 +208,7 @@ async def test_validate_token_normalizes_role_names(monkeypatch):
 
 
 async def test_malformed_token_returns_401(monkeypatch):
-    def boom(_t):
+    async def boom(_t):
         raise ValueError("bad token")
 
     monkeypatch.setattr(sec, "validate_and_decode_token", boom)
@@ -220,7 +223,9 @@ async def test_malformed_token_returns_401(monkeypatch):
 
 
 async def test_missing_sub_returns_401(monkeypatch):
-    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: {"jti": "j"})
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", AsyncMock(return_value={"jti": "j"})
+    )
     with pytest.raises(HTTPException) as exc:
         await sec.validate_token(
             _creds(),
@@ -233,7 +238,7 @@ async def test_missing_sub_returns_401(monkeypatch):
 
 async def test_invalid_uuid_sub_returns_401(monkeypatch):
     monkeypatch.setattr(
-        sec, "validate_and_decode_token", lambda _t: {"sub": "not-a-uuid"}
+        sec, "validate_and_decode_token", AsyncMock(return_value={"sub": "not-a-uuid"})
     )
     with pytest.raises(HTTPException) as exc:
         await sec.validate_token(
@@ -326,7 +331,7 @@ async def test_a_refused_token_is_logged_with_its_reason_and_claims(
         sub=USER_ID, jti="jti-123", exp=1790406000, iat=1790319600, iss="https://tdei"
     )
 
-    def expired(_t):
+    async def expired(_t):
         raise pyjwt.ExpiredSignatureError("Signature has expired")
 
     monkeypatch.setattr(sec, "validate_and_decode_token", expired)
@@ -339,7 +344,7 @@ async def test_a_refused_token_is_logged_with_its_reason_and_claims(
 
 
 async def test_a_lost_token_is_logged_as_the_value_the_client_sent(monkeypatch, caplog):
-    def undecodable(_t):
+    async def undecodable(_t):
         raise pyjwt.DecodeError("Not enough segments")
 
     monkeypatch.setattr(sec, "validate_and_decode_token", undecodable)
@@ -350,7 +355,7 @@ async def test_a_lost_token_is_logged_as_the_value_the_client_sent(monkeypatch, 
 
 
 async def test_a_token_refused_repeatedly_is_logged_once_a_minute(monkeypatch, caplog):
-    def bad(_t):
+    async def bad(_t):
         raise pyjwt.InvalidSignatureError("Signature verification failed")
 
     monkeypatch.setattr(sec, "validate_and_decode_token", bad)
@@ -373,13 +378,17 @@ async def test_the_first_refusal_is_logged_on_a_freshly_started_host(
 ):
     # monotonic() counts from boot, so it reads under a minute on a new host.
     monkeypatch.setattr(sec.time, "monotonic", lambda: 5.0)
-    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: {"jti": "j"})
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", AsyncMock(return_value={"jti": "j"})
+    )
     await _refuse("tok")
     assert len(_rejections(caplog)) == 1
 
 
 async def test_missing_sub_is_logged(monkeypatch, caplog):
-    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: {"jti": "j"})
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", AsyncMock(return_value={"jti": "j"})
+    )
     await _refuse("tok")
     assert "no sub claim" in _rejections(caplog)[0]
 
@@ -443,7 +452,9 @@ async def test_cache_hit_skips_refetch(monkeypatch):
         sec, "_tdei_client", _FakeTdeiClient(exc=httpx.ConnectError("x"))
     )
     monkeypatch.setattr(
-        sec, "validate_and_decode_token", lambda _t: {"sub": USER_ID, "jti": "j1"}
+        sec,
+        "validate_and_decode_token",
+        AsyncMock(return_value={"sub": USER_ID, "jti": "j1"}),
     )
     info = await sec.validate_token(
         _creds(),
@@ -591,7 +602,9 @@ class _GatedTdeiClient:
 
 
 def _validate_with(monkeypatch, payload, request=None):
-    monkeypatch.setattr(sec, "validate_and_decode_token", lambda _t: payload)
+    monkeypatch.setattr(
+        sec, "validate_and_decode_token", AsyncMock(return_value=payload)
+    )
     return sec.validate_token(
         _creds(),
         cast(AsyncSession, fakes.FakeSession(fakes.mappings())),
@@ -685,7 +698,9 @@ async def test_api_v1_request_waits_for_fresh_permissions_after_the_ttl(monkeypa
 
 async def test_fetch_fresh_user_info_returns_fresh_permissions(monkeypatch):
     monkeypatch.setattr(
-        sec, "validate_and_decode_token", lambda _t: {"sub": USER_ID, "jti": "j1"}
+        sec,
+        "validate_and_decode_token",
+        AsyncMock(return_value={"sub": USER_ID, "jti": "j1"}),
     )
     monkeypatch.setattr(
         sec, "_tdei_client", _FakeTdeiClient(_FakeResp(200, _pg_rows()))
@@ -1157,7 +1172,7 @@ async def test_basic_auth_yields_a_fully_populated_user_info(monkeypatch):
     payload = {"sub": USER_ID, "jti": "j1", "preferred_username": "alice"}
     decoded_tokens = []
 
-    def _decode(token):
+    async def _decode(token):
         decoded_tokens.append(token)
         return payload
 
