@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import NamedTuple
@@ -23,6 +24,7 @@ from api.core.config import settings
 from api.core.database import get_osm_session, get_task_session
 from api.core.json_schema import close_json_schema_client, init_json_schema_client
 from api.core.logging import get_logger, setup_logging
+from api.core.proxy_timing import ProxyTiming
 from api.core.security import (
     UserInfo,
     close_tdei_client,
@@ -169,6 +171,8 @@ _SENSITIVE_LOG_HEADERS = frozenset({"authorization", "cookie", "set-cookie"})
 # request -- including OPTIONS preflights CORSMiddleware intercepts itself.
 @app.middleware("http")
 async def log_request_headers(request: Request, call_next):
+    # Where a proxied request's ProxyTiming starts (its "deps" phase).
+    request.state.received_at = time.perf_counter()
     safe_headers = {
         k: ("<redacted>" if k.lower() in _SENSITIVE_LOG_HEADERS else v)
         for k, v in request.headers.items()
@@ -275,6 +279,7 @@ def get_workspace_repository(
 # @test: A `/workspace/{id}/...` prefix is stripped before the TENANTLESS_ENDPOINTS match and changeset-create detection, so both match the underlying path
 # @test: All the values for Host, X-Real-IP, X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto headers are correctly set when proxied to the OSM service
 # @test: The response from the OSM service is correctly streamed back to the client with the correct status code and headers, and the response body is not modified in any way
+# @test: A proxied response carries a Server-Timing header with its phases (deps, app, upstream, total), after any Server-Timing the gateway sent, and the upstream log line lists the same phases
 
 # This API route catches anything not otherwise defined above--MUST be last in this file
 #
@@ -602,6 +607,7 @@ async def catch_all(
     """
     Catch-all route to proxy requests to the OSM service.
     """
+    timing = ProxyTiming(getattr(request.state, "received_at", None))
 
     # Resolve the `/workspace/{id}/...` prefix first, so everything below --
     # the /api/v1/ guard, TENANTLESS_ENDPOINTS, changeset-create detection, and the
@@ -759,15 +765,25 @@ async def catch_all(
 
     if request.method == "GET":
         # No content to send for GET requests
-        rp_req = client.build_request(request.method, url, headers=req_headers)
+        rp_req = client.build_request(
+            request.method, url, headers=req_headers, extensions={"trace": timing.trace}
+        )
     else:
         rp_req = client.build_request(
-            request.method, url, headers=req_headers, content=request_content
+            request.method,
+            url,
+            headers=req_headers,
+            content=request_content,
+            extensions={"trace": timing.trace},
         )
 
     try:
+        timing.sending()
         rp_resp = await client.send(rp_req, stream=True)
-        logger.info(f"Upstream request to {rp_req.url} sent successfully")
+        timing.answered()
+        logger.info(
+            f"Upstream request to {rp_req.url} sent successfully ({timing.summary()})"
+        )
     except httpx.TimeoutException:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -810,6 +826,11 @@ async def catch_all(
         for k, v in rp_resp.headers.items()
         if k.lower() not in STRIP_RESPONSE_HEADERS
     }
+    # Appended to any the gateway sent (httpx lower-cases header names).
+    upstream_timing = forwarded_headers.get("server-timing")
+    forwarded_headers["server-timing"] = ", ".join(
+        t for t in (upstream_timing, timing.server_timing()) if t
+    )
 
     return StreamingResponse(
         rp_resp.aiter_raw(),
