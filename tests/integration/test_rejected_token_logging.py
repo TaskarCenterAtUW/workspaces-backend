@@ -72,7 +72,7 @@ async def test_a_lost_token_on_a_native_route_is_logged_as_sent(client, caplog):
 async def test_a_refused_token_on_the_osm_proxy_is_logged_and_not_forwarded(
     client, caplog, monkeypatch, upstream
 ):
-    def expired(_token):
+    async def expired(_token):
         raise pyjwt.ExpiredSignatureError("Signature has expired")
 
     # Stand in for the JWKS-backed verifier, which would reach out to TDEI.
@@ -93,7 +93,7 @@ async def test_a_refused_token_on_the_osm_proxy_is_logged_and_not_forwarded(
 
 
 async def test_a_retry_storm_is_logged_once(client, caplog, monkeypatch, upstream):
-    def expired(_token):
+    async def expired(_token):
         raise pyjwt.ExpiredSignatureError("Signature has expired")
 
     monkeypatch.setattr(sec, "validate_and_decode_token", expired)

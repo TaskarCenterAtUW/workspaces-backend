@@ -823,7 +823,7 @@ async def validate_token(
     )
 
     try:
-        payload = validate_and_decode_token(token)
+        payload = await validate_and_decode_token(token)
     except Exception as e:
         _log_rejected_token(token, f"{type(e).__name__}: {e}")
         raise credentials_exception
@@ -893,7 +893,7 @@ async def fetch_fresh_user_info(
     background refresh that serving the stale entry started -- since that
     began after the stale entry was found.
     """
-    payload = validate_and_decode_token(token)
+    payload = await validate_and_decode_token(token)
     user_uuid = UUID(payload["sub"])
     return await _fetch_user_info_once(
         user_uuid,
