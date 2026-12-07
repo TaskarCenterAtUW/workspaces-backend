@@ -44,6 +44,7 @@ from api.src.workspaces.schemas import WorkspaceType
 # @test: Test that the TDEI clients keep idle connections for WS_HTTP_KEEPALIVE_SECONDS
 # @test: Test that when WS_OSM_TOKEN_BRIDGE_ENABLED, a validated token is mirrored into oauth_access_tokens with the doorkeeper application + system-owner user + caller user auto-provisioned and expires_in from the JWT exp; and is a no-op when disabled
 # @test: Test that re-presenting a token reactivates its OSM row (revoked_at cleared, expiry refreshed) and that a rotated (superseded) token is revoked, both gated on WS_OSM_TOKEN_BRIDGE_ENABLED
+# @test: Test that a fresh cache hit is logged at DEBUG only (nearly every request is one), and a stale hit that starts a background refresh at INFO
 # @test: Test that every 401 from validate_token logs why the token was refused and its exp/jti, never the token itself, and at most once a minute per token
 
 # Set up logger for this module
@@ -848,7 +849,8 @@ async def validate_token(
     if entry is not None and entry.info.token_jti == current_jti:
         age = _now() - entry.fetched_at
         if age < settings.WS_USER_INFO_CACHE_TTL_SECONDS:
-            logger.info("Token validation cache hit")
+            # DEBUG: this is nearly every request. A stale hit (below) stays at INFO.
+            logger.debug("Token validation cache hit")
             return entry.info
         if age < settings.WS_USER_INFO_SERVE_STALE_SECONDS and _may_serve_stale(
             request.url.path

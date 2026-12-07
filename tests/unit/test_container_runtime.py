@@ -44,3 +44,9 @@ def test_uvicorn_uses_httptools_and_uvloop():
     assert AutoHTTPProtocol is HttpToolsProtocol
     # uvicorn's loop="auto" uses uvloop whenever it can be imported.
     assert importlib.util.find_spec("uvloop") is not None
+
+
+def test_uvicorn_runs_without_an_access_log():
+    lines = _instructions()
+    cmd = json.loads(next(line for line in lines if line.startswith("CMD"))[3:])
+    assert "uvicorn" in cmd and "--no-access-log" in cmd
