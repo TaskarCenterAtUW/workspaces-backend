@@ -32,5 +32,7 @@ ARG CODE_VERSION=unknown
 ENV CODE_VERSION=$CODE_VERSION
 
 # @test: uvicorn serves with httptools and uvloop (from uvicorn[standard]), which its default "auto" http and loop settings pick whenever they are installed
-# Run with uvicorn
-CMD ["uv", "run", "--no-sync", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# @test: uvicorn runs without its access log, which repeats what App Service's HTTP logs (AppServiceHTTPLogs) record for every request
+# Run with uvicorn. No access log: App Service already logs every request, with
+# the real client IP (uvicorn sees only the front end's 169.254.x address).
+CMD ["uv", "run", "--no-sync", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
