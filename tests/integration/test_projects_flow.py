@@ -3,6 +3,8 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 # Mark the whole module — every test in this file requires the
 # testcontainer + migrated DB + seeded workspace fixtures.
@@ -805,3 +807,340 @@ class TestProjectRoles:
             },
         )
         assert r.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Close, reset and patch on projects with tasks.
+# ---------------------------------------------------------------------------
+
+# Small task polygons inside SQUARE_POLY.
+TASK_1 = {
+    "type": "Polygon",
+    "coordinates": [
+        [[0.00, 0.00], [0.01, 0.00], [0.01, 0.01], [0.00, 0.01], [0.00, 0.00]]
+    ],
+}
+TASK_2 = {
+    "type": "Polygon",
+    "coordinates": [
+        [[0.02, 0.02], [0.03, 0.02], [0.03, 0.03], [0.02, 0.03], [0.02, 0.02]]
+    ],
+}
+
+
+async def _open_project(
+    client, wid: int, contributor, *tasks: dict, review_required: bool = False
+) -> int:
+    """Create -> AOI -> save tasks -> activate, acting as the LEAD; returns the id.
+
+    ``contributor`` (persisted via ``extra_user_factory``) is allocated so the
+    project can be activated. With ``review_required`` off, a contributor's
+    done submission completes a task.
+    """
+    r = await client.post(
+        API.format(wid=wid),
+        json={
+            "name": f"lifecycle-{uuid.uuid4().hex}",
+            "review_required": review_required,
+            "role_assignments": [
+                {"user_id": str(contributor.user_uuid), "role": "contributor"}
+            ],
+        },
+    )
+    assert r.status_code == 201, r.text
+    pid = r.json()["id"]
+    r = await client.post(f"{API.format(wid=wid)}/{pid}/aoi", json=SQUARE_POLY)
+    assert r.status_code == 200, r.text
+    r = await client.post(
+        f"{API.format(wid=wid)}/{pid}/tasks/save",
+        json={
+            "source": "import",
+            "feature_collection": {
+                "type": "FeatureCollection",
+                "features": [{"type": "Feature", "geometry": t} for t in tasks],
+            },
+        },
+    )
+    assert r.status_code == 201, r.text
+    r = await client.post(f"{API.format(wid=wid)}/{pid}/activate")
+    assert r.status_code == 200, r.text
+    return pid
+
+
+async def _create_draft(client, wid: int, name: str | None = None) -> int:
+    r = await client.post(
+        API.format(wid=wid), json={"name": name or f"draft-{uuid.uuid4().hex}"}
+    )
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+async def _map_task(client, wid: int, pid: int, task_number: int) -> None:
+    """Lock a task and submit it as done, as whoever is acting."""
+    base = f"{API.format(wid=wid)}/{pid}/tasks/{task_number}"
+    r = await client.post(f"{base}/lock")
+    assert r.status_code == 200, r.text
+    r = await client.post(f"{base}/submit", json={"done": True})
+    assert r.status_code == 200, r.text
+
+
+async def _complete_and_close(
+    client, override_user, lead, contributor, wid: int
+) -> int:
+    """An open project whose only task the contributor completes, closed by the LEAD."""
+    pid = await _open_project(client, wid, contributor, TASK_1)
+    override_user(contributor)
+    await _map_task(client, wid, pid, 1)
+    override_user(lead)
+    r = await client.post(f"{API.format(wid=wid)}/{pid}/close")
+    assert r.status_code == 200, r.text
+    return pid
+
+
+async def _audit(client, wid: int, pid: int, event_type: str) -> list[dict]:
+    r = await client.get(
+        f"{API.format(wid=wid)}/{pid}/audit", params={"event_type": event_type}
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["results"]
+
+
+async def _sql(url: str, sql: str, **params) -> list:
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as conn:
+            result = await conn.execute(text(sql), params)
+            return list(result.all()) if result.returns_rows else []
+    finally:
+        await engine.dispose()
+
+
+class TestProjectClose:
+    async def test_closes_an_open_project_whose_tasks_are_completed(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """All tasks completed and no locks: the project closes to done, audited."""
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project(client, seeded_workspace_id, contributor, TASK_1)
+        override_user(contributor)
+        await _map_task(client, seeded_workspace_id, pid, 1)
+        override_user(as_lead)
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/close")
+
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "done"
+        assert (
+            len(await _audit(client, seeded_workspace_id, pid, "project_closed")) == 1
+        )
+
+    async def test_only_an_open_project_can_be_closed(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """A draft project can't be closed."""
+        pid = await _create_draft(client, seeded_workspace_id)
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/close")
+
+        assert r.status_code == 422, r.text
+
+    async def test_refused_while_a_task_is_not_completed(
+        self, client, as_lead, seeded_workspace_id, extra_user_factory
+    ):
+        """A task still to map blocks closing."""
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project(client, seeded_workspace_id, contributor, TASK_1)
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/close")
+
+        assert r.status_code == 409, r.text
+        assert "not yet completed" in r.json()["detail"]
+
+    async def test_refused_while_a_lock_is_active(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        _pg_url,
+    ):
+        """An active lock blocks closing even when every task is completed.
+
+        The API can't leave a lock active on a completed task, so the task's
+        last lock is re-opened directly to exercise the guard.
+        """
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project(client, seeded_workspace_id, contributor, TASK_1)
+        override_user(contributor)
+        await _map_task(client, seeded_workspace_id, pid, 1)
+        override_user(as_lead)
+        await _sql(
+            _pg_url,
+            "UPDATE tasking_locks SET released_at = NULL, release_reason = NULL "
+            "WHERE id = (SELECT max(id) FROM tasking_locks WHERE project_id = :pid)",
+            pid=pid,
+        )
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/close")
+
+        assert r.status_code == 409, r.text
+        assert "active task locks" in r.json()["detail"]
+
+
+class TestProjectReset:
+    async def test_reset_rewinds_tasks_and_releases_locks(
+        self,
+        client,
+        as_lead,
+        override_user,
+        seeded_workspace_id,
+        extra_user_factory,
+        _pg_url,
+    ):
+        """Every task goes back to to_map with no lock or last mapper; the
+        active lock is released with reason 'reset'; the reset is audited."""
+        wid = seeded_workspace_id
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project(
+            client, wid, contributor, TASK_1, TASK_2, review_required=True
+        )
+        override_user(contributor)
+        await _map_task(client, wid, pid, 1)  # -> to_review, with a last mapper
+        r = await client.post(f"{API.format(wid=wid)}/{pid}/tasks/2/lock")
+        assert r.status_code == 200, r.text
+        override_user(as_lead)
+
+        r = await client.post(f"{API.format(wid=wid)}/{pid}/reset")
+
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "open"
+        tasks = (await client.get(f"{API.format(wid=wid)}/{pid}/tasks")).json()["tasks"]
+        assert [t["status"] for t in tasks] == ["to_map", "to_map"]
+        assert all(t["lock"] is None and t["last_mapper"] is None for t in tasks)
+        [(active, released_by_reset)] = await _sql(
+            _pg_url,
+            "SELECT count(*) FILTER (WHERE released_at IS NULL), "
+            "count(*) FILTER (WHERE release_reason = 'reset') "
+            "FROM tasking_locks WHERE project_id = :pid",
+            pid=pid,
+        )
+        assert (active, released_by_reset) == (0, 1)
+        assert len(await _audit(client, wid, pid, "project_reset")) == 1
+
+    async def test_reset_reopens_a_closed_project(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """A done project goes back to open, its tasks back to to_map."""
+        contributor = await extra_user_factory("contributor")
+        pid = await _complete_and_close(
+            client, override_user, as_lead, contributor, seeded_workspace_id
+        )
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/reset")
+
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "open"
+        tasks = (
+            await client.get(f"{API.format(wid=seeded_workspace_id)}/{pid}/tasks")
+        ).json()["tasks"]
+        assert [t["status"] for t in tasks] == ["to_map"]
+
+    async def test_a_draft_project_cannot_be_reset(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """A draft has nothing to reset."""
+        pid = await _create_draft(client, seeded_workspace_id)
+
+        r = await client.post(f"{API.format(wid=seeded_workspace_id)}/{pid}/reset")
+
+        assert r.status_code == 422, r.text
+
+
+class TestProjectPatch:
+    async def test_each_field_updates_alone_and_only_it_is_audited(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """Each field can be patched on its own; each edit's audit event names
+        only that field."""
+        pid = await _create_draft(client, seeded_workspace_id)
+        changes = {
+            "instructions": "Map every curb ramp",
+            "description": "Downtown sidewalks",
+            "lock_timeout_hours": 4,
+            "review_required": False,
+            "custom_imagery": {"id": "city-2026", "url": "https://example.com/{z}"},
+        }
+
+        for field, value in changes.items():
+            r = await client.patch(
+                f"{API.format(wid=seeded_workspace_id)}/{pid}", json={field: value}
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()[field] == value
+
+        edits = await _audit(client, seeded_workspace_id, pid, "project_edited")
+        assert sorted(e["details"]["updatedFields"] for e in edits) == sorted(
+            [field] for field in changes
+        )
+
+    async def test_a_closed_project_cannot_be_edited(
+        self, client, as_lead, override_user, seeded_workspace_id, extra_user_factory
+    ):
+        """PATCH on a done project is a 422."""
+        contributor = await extra_user_factory("contributor")
+        pid = await _complete_and_close(
+            client, override_user, as_lead, contributor, seeded_workspace_id
+        )
+
+        r = await client.patch(
+            f"{API.format(wid=seeded_workspace_id)}/{pid}", json={"name": "late edit"}
+        )
+
+        assert r.status_code == 422, r.text
+        assert "closed" in r.json()["detail"]
+
+    async def test_review_required_is_fixed_after_activation(
+        self, client, as_lead, seeded_workspace_id, extra_user_factory
+    ):
+        """Once open, review_required can't change; resending its value is fine."""
+        contributor = await extra_user_factory("contributor")
+        pid = await _open_project(
+            client, seeded_workspace_id, contributor, TASK_1, review_required=True
+        )
+        url = f"{API.format(wid=seeded_workspace_id)}/{pid}"
+
+        r = await client.patch(url, json={"review_required": False})
+        assert r.status_code == 422, r.text
+        assert "immutable" in r.json()["detail"]
+
+        r = await client.patch(url, json={"review_required": True})
+        assert r.status_code == 200, r.text
+
+    async def test_renaming_to_a_taken_name_is_409(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """Another project in the workspace already has the name."""
+        taken = f"taken-{uuid.uuid4().hex}"
+        await _create_draft(client, seeded_workspace_id, taken)
+        pid = await _create_draft(client, seeded_workspace_id)
+
+        r = await client.patch(
+            f"{API.format(wid=seeded_workspace_id)}/{pid}", json={"name": taken}
+        )
+
+        assert r.status_code == 409, r.text
+
+    async def test_an_empty_patch_changes_nothing(
+        self, client, as_lead, seeded_workspace_id
+    ):
+        """No fields: same project back, nothing audited."""
+        pid = await _create_draft(client, seeded_workspace_id)
+        url = f"{API.format(wid=seeded_workspace_id)}/{pid}"
+        before = (await client.get(url)).json()
+
+        r = await client.patch(url, json={})
+
+        assert r.status_code == 200, r.text
+        assert r.json() == before
+        assert await _audit(client, seeded_workspace_id, pid, "project_edited") == []
