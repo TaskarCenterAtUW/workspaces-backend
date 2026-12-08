@@ -3,6 +3,8 @@ import subprocess
 import sys
 
 
+# @test: Test that run_migrations upgrades the task database and then the OSM database, each with `<this interpreter> -m alembic -n <name> upgrade head`
+# @test: Test that a failed upgrade re-raises CalledProcessError, and that the OSM database isn't upgraded after the task upgrade fails
 def run_migrations():
     """
     Runs Alembic database migrations using sys.executable and module execution.

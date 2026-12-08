@@ -8,8 +8,16 @@
 #   --fail-fast     stop at the first failing step instead of running all
 #   --integration   also run the integration suite (`pytest -m integration`),
 #                   which boots a real PostGIS database via testcontainers and
-#                   therefore needs a running Docker daemon
+#                   therefore needs a running Docker daemon; then fail if total
+#                   coverage is below coverage_min, set below (CI runs with
+#                   this flag)
 set -uo pipefail
+
+# CI fails a change that leaves total coverage of api/ below this percentage,
+# measured over the unit and integration runs together. It is checked only with
+# --integration: the integration suite is what covers the repositories, so the
+# unit run alone (~72%) says nothing about the total.
+coverage_min=90
 
 cd "$(dirname "$0")/.."
 
@@ -60,6 +68,11 @@ run "Run tests"                      uv run pytest tests --junitxml=reports/juni
 # run in both passes are simply counted once.
 if [[ "${integration}" == 1 ]]; then
   run "Run integration tests"        uv run pytest tests -m integration --cov-append --junitxml=reports/junit-integration.xml
+  run "Check coverage is at least ${coverage_min}%" \
+    uv run coverage report --fail-under="${coverage_min}" --format=total
+else
+  echo ""
+  echo "(Coverage gate not checked: it needs --integration, which CI uses.)"
 fi
 
 summary_and_exit

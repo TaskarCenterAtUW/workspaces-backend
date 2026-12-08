@@ -123,6 +123,7 @@ class TaskingAuditRepository:
 
     # ---- listing queries --------------------------------------------------
 
+    # @test: Test that list_project_events filters by task number (from details.taskNumber), and by occurred_from and occurred_to, both inclusive
     async def list_project_events(
         self,
         workspace_id: int,
@@ -193,6 +194,7 @@ class TaskingAuditRepository:
             pagination=Pagination(page=page, page_size=page_size, total=total),
         )
 
+    # @test: Test that list_task_events filters by event type, by actor, and by occurred_from and occurred_to, both inclusive
     async def list_task_events(
         self,
         workspace_id: int,
