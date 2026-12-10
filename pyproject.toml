@@ -63,6 +63,14 @@ filterwarnings = [
     "ignore:(?s).*You probably want to use .session.exec:DeprecationWarning",
 ]
 
+[tool.coverage.run]
+# The repositories run on SQLAlchemy's async layer, which runs each database
+# call by switching greenlets. Without this, coverage loses the trace at a
+# method's first database call and reports everything after it as untested,
+# even when the integration tests run it (the tasking repositories read ~40%
+# instead of ~80%).
+concurrency = ["greenlet", "thread"]
+
 [tool.black]
 line-length = 88
 target-version = ["py312"]

@@ -338,7 +338,6 @@ async def create_workspace_from_file(
                 JobPatch(request=request_data),
                 ignore_permissions=True,
             )
-            print(f"Request data for job {job_id}: {request_data}")
             # Send the message over the bus here.
             messenger = Messenger()
             messenger.send_message(
