@@ -17,6 +17,7 @@ from sqlalchemy.engine.default import DefaultDialect
 
 from api.src.users.schemas import WorkspaceUserRoleType
 from api.src.workspaces.schemas import (
+    MAX_OSM_IMPORT_BBOX_AREA_DEG2,
     ExternalAppsDefinitionType,
     IntEnumType,
     QuestDefinitionType,
@@ -24,6 +25,7 @@ from api.src.workspaces.schemas import (
     QuestSettingsPatch,
     StrEnumType,
     Workspace,
+    WorkspaceCreateFromOSM,
     WorkspaceImagery,
     WorkspaceLongQuest,
     WorkspaceResponse,
@@ -227,3 +229,56 @@ def test_quest_settings_none_rejects_payload():
     )
     with pytest.raises(ValidationError):
         QuestSettingsPatch(type=QuestDefinitionTypeName.NONE, definition='{"a":1}')
+
+
+# --- WorkspaceCreateFromOSM -------------------------------------------------
+
+_SEATTLE_BBOX = [-122.3493, 47.61, -122.33, 47.6205]
+
+
+def _from_osm(bbox):
+    return WorkspaceCreateFromOSM(
+        title="Downtown",
+        tdeiProjectGroupId=UUID(factories.DEFAULT_PG_ID),
+        bbox=bbox,
+    )
+
+
+def test_from_osm_accepts_a_valid_bbox():
+    assert _from_osm(_SEATTLE_BBOX).bbox == _SEATTLE_BBOX
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [],
+        [-122.35, 47.61, -122.33],  # 3 values
+        [-122.35, 47.61, -122.33, 47.62, 0],  # 5 values
+        ["west", 47.61, -122.33, 47.62],  # not a number
+        [-181, 47.61, -122.33, 47.62],  # longitude out of range
+        [-122.35, -91, -122.33, 47.62],  # latitude out of range
+        [-122.35, 47.62, -122.33, 47.61],  # south >= north
+        [-122.33, 47.61, -122.35, 47.62],  # west >= east
+        [170, -10, -170, 10],  # crosses the antimeridian
+        [-123, 47, -122, 48],  # 1 square degree: too large
+    ],
+)
+def test_from_osm_rejects_a_bad_bbox(bbox):
+    with pytest.raises(ValidationError):
+        _from_osm(bbox)
+
+
+def test_from_osm_bbox_limit_is_inclusive():
+    side = MAX_OSM_IMPORT_BBOX_AREA_DEG2**0.5
+    assert _from_osm([0, 0, side, side]).bbox == [0, 0, side, side]
+
+
+def test_from_osm_workspace_is_osw_without_the_bbox_and_import_in_progress():
+    workspace = _from_osm(_SEATTLE_BBOX).toWorkspaceCreate()
+
+    assert workspace.type == WorkspaceType.OSW
+    assert workspace.title == "Downtown"
+    assert workspace.tdeiRecordId is None
+    assert "bbox" not in workspace.model_dump()
+    # WorkspaceRepository.create sets importStatus "in-progress" from this.
+    assert workspace.isTDEIDataset()

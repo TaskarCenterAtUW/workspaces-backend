@@ -682,6 +682,171 @@ async def test_create_invalid_body_422(client, login):
     assert response.status_code == 422
 
 
+# === POST /from-osm ========================================================
+
+OSM_BBOX = [-122.3493, 47.61, -122.33, 47.6205]
+
+
+@pytest.fixture
+def osm_import(app, monkeypatch):
+    """Record the import job and the bus message the route sends."""
+    recorded: dict = {"jobs": [], "updates": [], "messages": []}
+
+    class _FakeMessenger:
+        def send_message(self, message):
+            recorded["messages"].append(dict(message))
+
+    class _FakeJobsRepository:
+        async def create(self, _current_user, job_data):
+            recorded["jobs"].append(job_data)
+            return Job(
+                id=42,
+                job_type=job_data.job_type,
+                status=job_data.status,
+                request=job_data.request,
+                created_at=datetime(2026, 1, 1),
+                updated_at=datetime(2026, 1, 1),
+                workspace_id=job_data.workspace_id,
+            )
+
+        async def update(self, _current_user, job_id, job_data, **kwargs):
+            recorded["updates"].append((job_id, job_data, kwargs))
+            return Job(
+                id=job_id,
+                job_type="workspace-import-osm",
+                status="requested",
+                request=job_data.request or {},
+                created_at=datetime(2026, 1, 1),
+                updated_at=datetime(2026, 1, 1),
+                workspace_id=1,
+            )
+
+    monkeypatch.setattr(ws_routes, "Messenger", _FakeMessenger)
+    app.dependency_overrides[ws_routes.get_jobs_repository] = _FakeJobsRepository
+    return recorded
+
+
+def _osw_generator():
+    return factories.make_user_info(
+        project_group_ids=[factories.DEFAULT_PG_ID],
+        tdei_roles=[TdeiProjectGroupRole.MEMBER, TdeiProjectGroupRole.OSW_GENERATOR],
+    )
+
+
+async def test_create_from_osm(
+    client, login, task_session, osm_session, evictions, osm_import
+):
+    login(_osw_generator())
+    osm_session.queue(
+        fakes.scalar(1),  # assign_member_role: user exists
+        fakes.affected(1),  # assign_member_role: role upsert execute
+    )
+
+    response = await client.post(
+        f"{API}/from-osm",
+        json={
+            "title": "Downtown sidewalks",
+            "description": "From OSM",
+            "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
+            "bbox": OSM_BBOX,
+        },
+    )
+
+    assert response.status_code == 201
+    workspace_id = response.json()["workspaceId"]
+    assert workspace_id is not None
+    assert response.json()["importJobId"] == 42
+
+    # The workspace: OSW, no TDEI dataset, import in progress.
+    (workspace,) = task_session.added
+    assert workspace.type == "osw"
+    assert workspace.title == "Downtown sidewalks"
+    assert workspace.tdeiRecordId is None
+    assert workspace.importStatus == "in-progress"
+    assert task_session.commits == 1  # workspace insert
+    assert osm_session.commits == 1  # lead role insert
+
+    # The importer's payload, sent over the bus with the job's own id.
+    expected = {
+        "workspace_id": workspace_id,
+        "tdei_token": "test-token",
+        "data_type": "osm",
+        "import_type": "osm",
+        "tdei_project_group_id": factories.DEFAULT_PG_ID,
+        "bbox": OSM_BBOX,
+        "unique_job_id": 42,
+    }
+    (job,) = osm_import["jobs"]
+    assert job.job_type == "workspace-import-osm"
+    assert job.status == "requested"
+    assert job.workspace_id == workspace_id
+    ((job_id, patch, kwargs),) = osm_import["updates"]
+    assert job_id == 42
+    assert patch.request == expected
+    assert kwargs == {"ignore_permissions": True}
+    assert osm_import["messages"] == [expected]
+
+    assert evictions == [UUID(factories.DEFAULT_USER_ID)]
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [-122.35, 47.61, -122.33],  # 3 values
+        [-122.33, 47.61, -122.35, 47.62],  # west >= east
+        [-123, 47, -122, 48],  # too large
+    ],
+)
+async def test_create_from_osm_bad_bbox_422(
+    client, login, task_session, osm_import, bbox
+):
+    login(_osw_generator())
+    response = await client.post(
+        f"{API}/from-osm",
+        json={
+            "title": "Bad",
+            "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
+            "bbox": bbox,
+        },
+    )
+    assert response.status_code == 422
+    assert task_session.commits == 0
+    assert osm_import["jobs"] == [] and osm_import["messages"] == []
+
+
+async def test_create_from_osm_missing_bbox_422(client, login, osm_import):
+    login(_osw_generator())
+    response = await client.post(
+        f"{API}/from-osm",
+        json={"title": "No Box", "tdeiProjectGroupId": factories.DEFAULT_PG_ID},
+    )
+    assert response.status_code == 422
+    assert osm_import["jobs"] == []
+
+
+async def test_create_from_osm_without_osw_role_403(
+    client, login, task_session, osm_import
+):
+    # A Pathways generator may not create the OSW workspace an OSM import makes.
+    login(
+        factories.make_user_info(
+            project_group_ids=[factories.DEFAULT_PG_ID],
+            tdei_roles=[TdeiProjectGroupRole.PATHWAYS_GENERATOR],
+        )
+    )
+    response = await client.post(
+        f"{API}/from-osm",
+        json={
+            "title": "Not Allowed",
+            "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
+            "bbox": OSM_BBOX,
+        },
+    )
+    assert response.status_code == 403
+    assert task_session.commits == 0
+    assert osm_import["jobs"] == [] and osm_import["messages"] == []
+
+
 # === PATCH /{id} update ====================================================
 
 
