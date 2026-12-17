@@ -6,7 +6,7 @@ from uuid import UUID
 
 from fastapi import Form
 from geoalchemy2 import Geometry
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from sqlalchemy import JSON as SAJson
 from sqlalchemy import Boolean, Column, SmallInteger, TypeDecorator, Unicode
 from sqlmodel import Field, Relationship, SQLModel
@@ -206,6 +206,67 @@ class WorkspaceCreateWithForm(WorkspaceCreate):
             description=description,
             tdeiProjectGroupId=tdeiProjectGroupId,
         )
+
+
+# The largest bbox, in square degrees, an OSM import accepts. workspaces-importer
+# refuses larger ones too (OVERPASS_MAX_AREA_DEG2): public Overpass servers time
+# out on them. Checking here as well rejects the request before an empty
+# workspace is created.
+MAX_OSM_IMPORT_BBOX_AREA_DEG2 = 0.25
+
+
+class WorkspaceCreateFromOSM(SQLModel):
+    """Fields the client supplies to create an OSW workspace from the OSM data
+    (sidewalks, crossings and kerbs) inside a bounding box."""
+
+    title: str
+    description: Optional[str] = None
+    tdeiProjectGroupId: UUID
+    bbox: list[float]
+    """West, south, east, north: longitudes and latitudes in WGS84."""
+
+    @field_validator("bbox")
+    @classmethod
+    def _check_bbox(cls, bbox: list[float]) -> list[float]:
+        if len(bbox) != 4:
+            raise ValueError("bbox must be [west, south, east, north]")
+        west, south, east, north = bbox
+        if not (-180 <= west <= 180 and -180 <= east <= 180):
+            raise ValueError("bbox longitudes must be between -180 and 180")
+        if not (-90 <= south <= 90 and -90 <= north <= 90):
+            raise ValueError("bbox latitudes must be between -90 and 90")
+        if south >= north:
+            raise ValueError("bbox south must be less than north")
+        if west >= east:
+            raise ValueError(
+                "bbox west must be less than east; bboxes crossing the "
+                "antimeridian are not supported"
+            )
+        area = (east - west) * (north - south)
+        if area > MAX_OSM_IMPORT_BBOX_AREA_DEG2:
+            raise ValueError(
+                f"bbox is {area:.4f} square degrees, more than the "
+                f"{MAX_OSM_IMPORT_BBOX_AREA_DEG2} allowed"
+            )
+        return bbox
+
+    def toWorkspaceCreate(self) -> "WorkspaceCreateForOSMImport":
+        """The workspace to create, without the bbox, which goes to the importer."""
+        return WorkspaceCreateForOSMImport(
+            type=WorkspaceType.OSW,
+            title=self.title,
+            description=self.description,
+            tdeiProjectGroupId=self.tdeiProjectGroupId,
+        )
+
+
+class WorkspaceCreateForOSMImport(WorkspaceCreate):
+    """An OSW workspace that workspaces-importer fills from OSM. It has no TDEI
+    dataset, but an import follows, so it starts with importStatus in-progress
+    like the other imports (WorkspaceRepository.create)."""
+
+    def isTDEIDataset(self) -> bool:
+        return True
 
 
 class WorkspacePatch(SQLModel):

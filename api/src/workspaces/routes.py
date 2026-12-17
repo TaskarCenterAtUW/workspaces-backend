@@ -43,6 +43,7 @@ from api.src.workspaces.schemas import (
     WorkspaceCreate,
     WorkspaceCreateCheck,
     WorkspaceCreateCheckResponse,
+    WorkspaceCreateFromOSM,
     WorkspaceCreateWithForm,
     WorkspaceImagery,
     WorkspaceNameCheck,
@@ -348,6 +349,80 @@ async def create_workspace_from_file(
         return {"workspaceId": workspace.id, "importJobId": job_id}
     except Exception as e:
         logger.error(f"Failed to create workspace: {str(e)}")
+        raise
+
+
+# @test: Test that this endpoint creates an OSW workspace, makes the creator its lead, and queues an import job whose request carries import_type "osm", data_type "osm", the bbox and the job's own id
+# @test: Test that this endpoint returns 422 for a bbox that is not 4 numbers, out of range, inverted (south >= north or west >= east) or larger than MAX_OSM_IMPORT_BBOX_AREA_DEG2, without creating a workspace
+# @test: Test that this endpoint returns 403 for a user who may not create an OSW workspace in that project group, without creating a workspace or a job
+# @test: Test that this endpoint evicts the creator's cache after the workspace is created
+
+
+# Creates an OSW workspace and queues workspaces-importer to fill it with the
+# OSM sidewalks, crossings and kerbs inside the bbox (fetched from Overpass).
+@router.post("/from-osm", status_code=status.HTTP_201_CREATED)
+async def create_workspace_from_osm(
+    workspace_data: WorkspaceCreateFromOSM,
+    repository_ws: WorkspaceRepository = Depends(get_workspace_repository),
+    repository_users: UserRepository = Depends(get_user_repository),
+    jobs_repository: JobRepository = Depends(get_jobs_repository),
+    current_user: UserInfo = Depends(validate_token),
+) -> dict[str, int | None]:
+    try:
+        workspace = await repository_ws.create(
+            current_user, workspace_data.toWorkspaceCreate()
+        )
+        assert workspace.id is not None  # freshly persisted workspace has an id
+
+        # Assign the creator as lead so that non-POC members can manage their
+        # own workspace:
+        #
+        await repository_users.assign_member_role(
+            workspace.id,
+            current_user.user_uuid,
+            WorkspaceUserRoleType.LEAD,
+        )
+
+        # workspaces-importer reads this as its payload.json: keep the keys to
+        # the ones its Payload accepts.
+        request_data = {
+            "workspace_id": workspace.id,
+            "tdei_token": current_user.credentials,
+            "data_type": "osm",
+            "import_type": "osm",
+            "tdei_project_group_id": str(workspace_data.tdeiProjectGroupId),
+            "bbox": workspace_data.bbox,
+        }
+        create_job = await jobs_repository.create(
+            current_user,
+            JobCreate(
+                job_type="workspace-import-osm",
+                status="requested",
+                request=request_data,
+                workspace_id=workspace.id,
+            ),
+        )
+        job_id = create_job.id
+        logger.info(
+            f"OSM import job with ID: {job_id} created for workspace ID: {workspace.id}"
+        )
+
+        request_data["unique_job_id"] = job_id
+        await jobs_repository.update(
+            current_user,
+            job_id,
+            JobPatch(request=request_data),
+            ignore_permissions=True,
+        )
+        Messenger().send_message(request_data)
+
+        # Evict the creator's cache so their next request reflects the new
+        # workspace and lead role:
+        #
+        evict_user_from_cache(current_user.user_uuid)
+        return {"workspaceId": workspace.id, "importJobId": job_id}
+    except Exception as e:
+        logger.error(f"Failed to create workspace from OSM: {str(e)}")
         raise
 
 
