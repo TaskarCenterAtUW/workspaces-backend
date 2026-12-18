@@ -1,12 +1,15 @@
 import json
+import re
 from datetime import datetime
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING, Any, Optional, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional, Self
 from uuid import UUID
 
 from fastapi import Form
 from geoalchemy2 import Geometry
-from pydantic import field_validator, model_validator
+from pydantic import Strict, field_validator, model_validator
+from shapely import is_valid_reason
+from shapely.geometry import Polygon as ShapelyPolygon
 from sqlalchemy import JSON as SAJson
 from sqlalchemy import Boolean, Column, SmallInteger, TypeDecorator, Unicode
 from sqlmodel import Field, Relationship, SQLModel
@@ -208,50 +211,113 @@ class WorkspaceCreateWithForm(WorkspaceCreate):
         )
 
 
-# The largest bbox, in square degrees, an OSM import accepts. workspaces-importer
-# refuses larger ones too (OVERPASS_MAX_AREA_DEG2): public Overpass servers time
-# out on them. Checking here as well rejects the request before an empty
-# workspace is created.
-MAX_OSM_IMPORT_BBOX_AREA_DEG2 = 0.25
+# GEOS validity reasons end with the location, e.g. "Self-intersection[0.5 0.5]".
+_INVALID_REASON = re.compile(r"^(?P<reason>.*)\[(?P<x>\S+) (?P<y>\S+)\]$")
+
+
+def _describe_invalid_polygon(reason: str) -> str:
+    """A user-facing message for a GEOS validity reason."""
+    match = _INVALID_REASON.match(reason)
+    if match is None:
+        return f"polygon is not valid: {reason}"
+    where = f"({float(match['x']):.7f}, {float(match['y']):.7f})"
+    if "self-intersection" in match["reason"].lower():
+        return (
+            f"polygon intersects itself at {where}; its edges must not cross "
+            "or touch"
+        )
+    return f"polygon is not valid: {match['reason']} at {where}"
+
+
+# A coordinate: a JSON number. Strict, so "1.5" and true are refused rather than
+# silently coerced; ints are still accepted.
+_Coordinate = Annotated[float, Strict()]
+
+
+class OSMImportPolygon(SQLModel):
+    """A GeoJSON Polygon geometry with a single ring, in WGS84 (lon, lat).
+
+    Overpass's ``poly:`` filter takes one ring, so MultiPolygons and polygons
+    with holes are refused. Positions may carry an altitude, which is dropped.
+
+    There is deliberately no limit on the area yet: one will be set once
+    regression testing shows how large an area Overpass handles.
+    """
+
+    type: Literal["Polygon"]
+    coordinates: list[list[list[_Coordinate]]]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _check_type(cls, data: Any) -> Any:
+        # Before the shape check, so a MultiPolygon gets a clear message rather
+        # than a complaint about nesting depth.
+        if isinstance(data, dict):
+            kind = data.get("type")
+            if kind == "MultiPolygon":
+                raise ValueError("MultiPolygon is not supported; send one Polygon")
+            if kind != "Polygon":
+                raise ValueError(f"polygon type must be 'Polygon', got {kind!r}")
+        return data
+
+    @field_validator("coordinates")
+    @classmethod
+    def _check_coordinates(
+        cls, coordinates: list[list[list[float]]]
+    ) -> list[list[list[float]]]:
+        if len(coordinates) != 1:
+            raise ValueError(
+                "polygon must have exactly one ring; holes are not supported"
+            )
+        (ring,) = coordinates
+        if any(len(position) not in (2, 3) for position in ring):
+            raise ValueError("polygon positions must be [longitude, latitude]")
+        ring = [position[:2] for position in ring]
+        if len(ring) < 4:
+            raise ValueError("polygon ring needs at least 4 positions")
+        if ring[0] != ring[-1]:
+            raise ValueError(
+                "polygon ring must be closed (first and last position equal)"
+            )
+        lons = [lon for lon, _ in ring]
+        lats = [lat for _, lat in ring]
+        if not all(-180 <= lon <= 180 for lon in lons):
+            raise ValueError("polygon longitudes must be between -180 and 180")
+        if not all(-90 <= lat <= 90 for lat in lats):
+            raise ValueError("polygon latitudes must be between -90 and 90")
+        # A ring this wide is almost always one that crosses the antimeridian
+        # (e.g. 179.9 to -179.9), which Overpass would read as going the long
+        # way round the globe.
+        if max(lons) - min(lons) >= 180:
+            raise ValueError(
+                "polygons spanning 180 degrees of longitude or more, or crossing "
+                "the antimeridian, are not supported"
+            )
+        shape = ShapelyPolygon(ring)
+        # Every point on one line. Checked before validity, which reports this as
+        # a self-intersection. The hull, not the polygon: a symmetric figure-eight's
+        # two halves cancel out to an area of 0 too.
+        if shape.convex_hull.area == 0:
+            raise ValueError("polygon has no area")
+        # A self-intersecting ring (a figure-eight, or a spike that doubles back)
+        # would make Overpass select something other than what the user drew.
+        if not shape.is_valid:
+            raise ValueError(_describe_invalid_polygon(is_valid_reason(shape)))
+        return [ring]
 
 
 class WorkspaceCreateFromOSM(SQLModel):
     """Fields the client supplies to create an OSW workspace from the OSM data
-    (sidewalks, crossings and kerbs) inside a bounding box."""
+    (sidewalks, crossings and kerbs) inside a polygon."""
 
     title: str
     description: Optional[str] = None
     tdeiProjectGroupId: UUID
-    bbox: list[float]
-    """West, south, east, north: longitudes and latitudes in WGS84."""
-
-    @field_validator("bbox")
-    @classmethod
-    def _check_bbox(cls, bbox: list[float]) -> list[float]:
-        if len(bbox) != 4:
-            raise ValueError("bbox must be [west, south, east, north]")
-        west, south, east, north = bbox
-        if not (-180 <= west <= 180 and -180 <= east <= 180):
-            raise ValueError("bbox longitudes must be between -180 and 180")
-        if not (-90 <= south <= 90 and -90 <= north <= 90):
-            raise ValueError("bbox latitudes must be between -90 and 90")
-        if south >= north:
-            raise ValueError("bbox south must be less than north")
-        if west >= east:
-            raise ValueError(
-                "bbox west must be less than east; bboxes crossing the "
-                "antimeridian are not supported"
-            )
-        area = (east - west) * (north - south)
-        if area > MAX_OSM_IMPORT_BBOX_AREA_DEG2:
-            raise ValueError(
-                f"bbox is {area:.4f} square degrees, more than the "
-                f"{MAX_OSM_IMPORT_BBOX_AREA_DEG2} allowed"
-            )
-        return bbox
+    polygon: OSMImportPolygon
+    """A GeoJSON Polygon (one ring, no holes) in WGS84."""
 
     def toWorkspaceCreate(self) -> "WorkspaceCreateForOSMImport":
-        """The workspace to create, without the bbox, which goes to the importer."""
+        """The workspace to create, without the polygon, which goes to the importer."""
         return WorkspaceCreateForOSMImport(
             type=WorkspaceType.OSW,
             title=self.title,

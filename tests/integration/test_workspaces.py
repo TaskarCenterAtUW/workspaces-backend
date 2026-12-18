@@ -684,7 +684,12 @@ async def test_create_invalid_body_422(client, login):
 
 # === POST /from-osm ========================================================
 
-OSM_BBOX = [-122.3493, 47.61, -122.33, 47.6205]
+OSM_POLYGON = {
+    "type": "Polygon",
+    "coordinates": [
+        [[-122.3493, 47.61], [-122.33, 47.61], [-122.34, 47.6205], [-122.3493, 47.61]]
+    ],
+}
 
 
 @pytest.fixture
@@ -748,7 +753,7 @@ async def test_create_from_osm(
             "title": "Downtown sidewalks",
             "description": "From OSM",
             "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
-            "bbox": OSM_BBOX,
+            "polygon": OSM_POLYGON,
         },
     )
 
@@ -773,7 +778,7 @@ async def test_create_from_osm(
         "data_type": "osm",
         "import_type": "osm",
         "tdei_project_group_id": factories.DEFAULT_PG_ID,
-        "bbox": OSM_BBOX,
+        "polygon": OSM_POLYGON,
         "unique_job_id": 42,
     }
     (job,) = osm_import["jobs"]
@@ -790,15 +795,31 @@ async def test_create_from_osm(
 
 
 @pytest.mark.parametrize(
-    "bbox",
+    "polygon",
     [
-        [-122.35, 47.61, -122.33],  # 3 values
-        [-122.33, 47.61, -122.35, 47.62],  # west >= east
-        [-123, 47, -122, 48],  # too large
+        # A MultiPolygon is not supported.
+        {"type": "MultiPolygon", "coordinates": [OSM_POLYGON["coordinates"]]},
+        # A ring that is not closed.
+        {"type": "Polygon", "coordinates": [OSM_POLYGON["coordinates"][0][:-1]]},
+        # A polygon with a hole.
+        {
+            "type": "Polygon",
+            "coordinates": [
+                [[-123, 47], [-122, 47], [-122, 48], [-123, 47]],
+                [[-122.8, 47.2], [-122.3, 47.2], [-122.3, 47.6], [-122.8, 47.2]],
+            ],
+        },
+        # A figure-eight: its edges cross.
+        {
+            "type": "Polygon",
+            "coordinates": [[[0, 0], [1, 1], [1, 0], [0, 1], [0, 0]]],
+        },
+        # A bbox, the old shape.
+        [-122.3493, 47.61, -122.33, 47.6205],
     ],
 )
-async def test_create_from_osm_bad_bbox_422(
-    client, login, task_session, osm_import, bbox
+async def test_create_from_osm_bad_polygon_422(
+    client, login, task_session, osm_import, polygon
 ):
     login(_osw_generator())
     response = await client.post(
@@ -806,7 +827,7 @@ async def test_create_from_osm_bad_bbox_422(
         json={
             "title": "Bad",
             "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
-            "bbox": bbox,
+            "polygon": polygon,
         },
     )
     assert response.status_code == 422
@@ -814,11 +835,35 @@ async def test_create_from_osm_bad_bbox_422(
     assert osm_import["jobs"] == [] and osm_import["messages"] == []
 
 
-async def test_create_from_osm_missing_bbox_422(client, login, osm_import):
+async def test_create_from_osm_accepts_a_large_polygon(
+    client, login, task_session, osm_session, evictions, osm_import
+):
+    # No area limit yet: one is set after regression testing.
+    login(_osw_generator())
+    osm_session.queue(fakes.scalar(1), fakes.affected(1))  # assign_member_role
+    large = {
+        "type": "Polygon",
+        "coordinates": [[[-130, 40], [-120, 40], [-120, 50], [-130, 50], [-130, 40]]],
+    }
+
+    response = await client.post(
+        f"{API}/from-osm",
+        json={
+            "title": "Large",
+            "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
+            "polygon": large,
+        },
+    )
+
+    assert response.status_code == 201
+    assert osm_import["messages"][0]["polygon"] == large
+
+
+async def test_create_from_osm_missing_polygon_422(client, login, osm_import):
     login(_osw_generator())
     response = await client.post(
         f"{API}/from-osm",
-        json={"title": "No Box", "tdeiProjectGroupId": factories.DEFAULT_PG_ID},
+        json={"title": "No Area", "tdeiProjectGroupId": factories.DEFAULT_PG_ID},
     )
     assert response.status_code == 422
     assert osm_import["jobs"] == []
@@ -839,7 +884,7 @@ async def test_create_from_osm_without_osw_role_403(
         json={
             "title": "Not Allowed",
             "tdeiProjectGroupId": factories.DEFAULT_PG_ID,
-            "bbox": OSM_BBOX,
+            "polygon": OSM_POLYGON,
         },
     )
     assert response.status_code == 403
