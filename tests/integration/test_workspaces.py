@@ -775,7 +775,7 @@ async def test_create_from_osm(
     expected = {
         "workspace_id": workspace_id,
         "tdei_token": "test-token",
-        "data_type": "osm",
+        "data_type": "osw",
         "import_type": "osm",
         "tdei_project_group_id": factories.DEFAULT_PG_ID,
         "polygon": OSM_POLYGON,

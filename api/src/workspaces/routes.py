@@ -51,6 +51,7 @@ from api.src.workspaces.schemas import (
     WorkspacePatch,
     WorkspaceResponse,
     WorkspaceSummaryResponse,
+    WorkspaceType,
 )
 
 # Set up logger for this module
@@ -352,7 +353,7 @@ async def create_workspace_from_file(
         raise
 
 
-# @test: Test that this endpoint creates an OSW workspace, makes the creator its lead, and queues an import job whose request carries import_type "osm", data_type "osm", the polygon (as a 2D GeoJSON Polygon) and the job's own id
+# @test: Test that this endpoint creates an OSW workspace, makes the creator its lead, and queues an import job whose request carries import_type "osm", data_type "osw" (the workspace's type, as in the other create routes), the polygon (as a 2D GeoJSON Polygon) and the job's own id
 # @test: Test that this endpoint returns 422 for a polygon that is not a GeoJSON Polygon (including a MultiPolygon), has holes, is not closed, has fewer than 4 positions, is out of range, crosses the antimeridian, has no area or intersects itself, without creating a workspace
 # @test: Test that this endpoint accepts a polygon of any size (no area limit yet)
 # @test: Test that this endpoint returns 403 for a user who may not create an OSW workspace in that project group, without creating a workspace or a job
@@ -389,7 +390,9 @@ async def create_workspace_from_osm(
         request_data = {
             "workspace_id": workspace.id,
             "tdei_token": current_user.credentials,
-            "data_type": "osm",
+            # data_type is the workspace's type, as in the other create routes;
+            # import_type says the data comes from OSM.
+            "data_type": WorkspaceType.OSW.value,
             "import_type": "osm",
             "tdei_project_group_id": str(workspace_data.tdeiProjectGroupId),
             "polygon": workspace_data.polygon.model_dump(),
