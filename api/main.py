@@ -452,7 +452,7 @@ TENANTLESS_ENDPOINTS: list[TenantlessEndpoint] = [
     ),
     # Provisioning the caller's own user row during authentication.
     TenantlessEndpoint(
-        re.compile(r"^/api/0\.6/user/([^/]+)$"),
+        re.compile(r"^/api/0\.6/user/(?!(?:preferences|messages)$)([^/]+)$"),
         {"PUT"},
         _is_provisioning_self,
         "You may only provision your own user",
