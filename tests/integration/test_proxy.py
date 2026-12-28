@@ -7,6 +7,8 @@ Covers the @test comments in api/main.py:
 - 4xx/5xx upstream responses are logged to Sentry and the status is preserved
 - TENANTLESS_ENDPOINTS allow specific paths/methods without an X-Workspace
   header, but still authorize against the id in the path
+- supplying a workspace never relaxes those path rules, and one that differs
+  from the id in /api/0.6/workspaces/{id}... -> 400
 - only the decorator's methods are proxied (others -> 405)
 - X-Workspace not in the user's accessible workspaces -> 403
 - a 403 decided on a stale user-info entry is re-checked on fresh permissions
@@ -636,6 +638,145 @@ async def test_workspace_schema_management_checks_the_id_in_the_path(
 
     assert response.status_code == 403
     assert mock_osm.last_request is None
+
+
+def _select_workspace(source: str, workspace_id: int, path: str):
+    """(path, headers) selecting a workspace by header or by path prefix."""
+    if source == "header":
+        return path, {"X-Workspace": str(workspace_id)}
+    return f"/workspace/{workspace_id}{path}", {}
+
+
+@pytest.mark.parametrize("source", ["header", "prefix"])
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/workspaces/999"),
+        ("DELETE", "/api/0.6/workspaces/999"),
+        ("DELETE", "/api/0.6/workspaces/999/"),
+        ("GET", "/api/0.6/workspaces/999/bbox"),
+        ("GET", "/api/0.6/workspaces/999/bbox.json"),
+    ],
+)
+async def test_supplied_workspace_must_match_the_id_in_the_path(
+    client, login, mock_osm, source, method, path
+):
+    # Lead on 123, so only the mismatch can be what refuses this.
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [123]},
+            osm_workspace_roles={123: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    url, headers = _select_workspace(source, 123, path)
+
+    response = await client.request(method, url, headers=headers)
+
+    assert response.status_code == 400
+    assert "mismatch" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+async def test_basic_username_workspace_must_match_the_id_in_the_path(
+    app, client, mock_osm
+):
+    user = factories.make_user_info(accessible_workspace_ids={"pg": [123]})
+
+    async def _basic_user(request: Request):
+        request.state.basic_workspace_id = 123
+        return user
+
+    app.dependency_overrides[validate_token] = _basic_user
+
+    response = await client.delete("/api/0.6/workspaces/999")
+
+    assert response.status_code == 400
+    assert mock_osm.last_request is None
+
+
+@pytest.mark.parametrize("source", ["header", "prefix"])
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/workspaces/123"),
+        ("DELETE", "/api/0.6/workspaces/123"),
+        # Other spellings that lighttpd and rails resolve to the same route.
+        ("DELETE", "/api/0.6/workspaces/123/"),
+        ("DELETE", "/api/0.6/workspaces/123.json"),
+        ("DELETE", "/api/0.6/workspaces/123%20"),
+        ("DELETE", "/api/0.6/workspaces/%253123"),
+        ("DELETE", "/api/0.6/workspaces//123"),
+        ("DELETE", "/api/0.6/x/%2E%2E/workspaces/123"),
+        # Rack::MethodOverride can turn this into a DELETE.
+        ("POST", "/api/0.6/workspaces/123"),
+    ],
+)
+async def test_supplied_workspace_does_not_bypass_the_lead_check(
+    client, login, mock_osm, source, method, path
+):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    url, headers = _select_workspace(source, 123, path)
+
+    response = await client.request(method, url, headers=headers)
+
+    assert response.status_code == 403
+    assert "lead" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_lead_may_manage_workspace_schema_with_matching_header(
+    client, login, mock_osm, method
+):
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [123]},
+            osm_workspace_roles={123: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    response = await client.request(
+        method, "/api/0.6/workspaces/123", headers={"X-Workspace": "123"}
+    )
+    assert response.status_code == 200
+
+
+async def test_contributor_may_read_bbox_with_matching_header(client, login, mock_osm):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    response = await client.get(
+        "/api/0.6/workspaces/123/bbox", headers={"X-Workspace": "123"}
+    )
+    assert response.status_code == 200
+
+
+async def test_supplied_workspace_does_not_bypass_provisioning_self_check(
+    client, login, mock_osm
+):
+    user = login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    headers = {"X-Workspace": "123"}
+
+    for path in ("/api/0.6/user/someone-else", "/api/0.6/user/someone-else/"):
+        response = await client.put(path, headers=headers)
+        assert response.status_code == 403
+        assert mock_osm.last_request is None
+
+    ok = await client.put(f"/api/0.6/user/{user.user_uuid}", headers=headers)
+    assert ok.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/user/preferences"),
+        ("PUT", "/api/0.6/user/preferences.json"),
+        ("POST", "/api/0.6/user/messages"),
+    ],
+)
+async def test_user_resources_are_not_mistaken_for_provisioning(
+    client, login, mock_osm, method, path
+):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    response = await client.request(method, path, headers={"X-Workspace": "123"})
+    assert response.status_code == 200
 
 
 async def test_poc_may_manage_workspace_schema(client, login, mock_osm):
