@@ -7,6 +7,8 @@ Covers the @test comments in api/main.py:
 - 4xx/5xx upstream responses are logged to Sentry and the status is preserved
 - TENANTLESS_ENDPOINTS allow specific paths/methods without an X-Workspace
   header, but still authorize against the id in the path
+- supplying a workspace never relaxes those path rules, and one that differs
+  from the id in /api/0.6/workspaces/{id}... -> 400
 - only the decorator's methods are proxied (others -> 405)
 - X-Workspace not in the user's accessible workspaces -> 403
 - a 403 decided on a stale user-info entry is re-checked on fresh permissions
@@ -638,6 +640,151 @@ async def test_workspace_schema_management_checks_the_id_in_the_path(
     assert mock_osm.last_request is None
 
 
+def _select_workspace(source: str, workspace_id: int, path: str):
+    """(path, headers) selecting a workspace by header or by path prefix."""
+    if source == "header":
+        return path, {"X-Workspace": str(workspace_id)}
+    return f"/workspace/{workspace_id}{path}", {}
+
+
+@pytest.mark.parametrize("source", ["header", "prefix"])
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/workspaces/999"),
+        ("DELETE", "/api/0.6/workspaces/999"),
+        ("DELETE", "/api/0.6/workspaces/999/"),
+        ("GET", "/api/0.6/workspaces/999/bbox"),
+        ("GET", "/api/0.6/workspaces/999/bbox.json"),
+        # A matrix (`;`) param must not hide the real id from the match.
+        ("DELETE", "/api/0.6/workspaces/999;x=1"),
+    ],
+)
+async def test_supplied_workspace_must_match_the_id_in_the_path(
+    client, login, mock_osm, source, method, path
+):
+    # Lead on 123, so only the mismatch can be what refuses this.
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [123]},
+            osm_workspace_roles={123: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    url, headers = _select_workspace(source, 123, path)
+
+    response = await client.request(method, url, headers=headers)
+
+    assert response.status_code == 400
+    assert "mismatch" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+async def test_basic_username_workspace_must_match_the_id_in_the_path(
+    app, client, mock_osm
+):
+    user = factories.make_user_info(accessible_workspace_ids={"pg": [123]})
+
+    async def _basic_user(request: Request):
+        request.state.basic_workspace_id = 123
+        return user
+
+    app.dependency_overrides[validate_token] = _basic_user
+
+    response = await client.delete("/api/0.6/workspaces/999")
+
+    assert response.status_code == 400
+    assert mock_osm.last_request is None
+
+
+@pytest.mark.parametrize("source", ["header", "prefix"])
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/workspaces/123"),
+        ("DELETE", "/api/0.6/workspaces/123"),
+        # Other spellings that lighttpd and rails resolve to the same route.
+        ("DELETE", "/api/0.6/workspaces/123/"),
+        ("DELETE", "/api/0.6/workspaces/123.json"),
+        ("DELETE", "/api/0.6/workspaces/123%20"),
+        ("DELETE", "/api/0.6/workspaces/%253123"),
+        ("DELETE", "/api/0.6/workspaces//123"),
+        ("DELETE", "/api/0.6/x/%2E%2E/workspaces/123"),
+        # Rack discards matrix (`;`) params before routing, so these reach
+        # `workspaces#destroy` with id 123 too.
+        ("DELETE", "/api/0.6/workspaces/123;foo=bar"),
+        ("DELETE", "/api/0.6/workspaces/123;foo=bar.json"),
+        # Rack::MethodOverride can turn this into a DELETE.
+        ("POST", "/api/0.6/workspaces/123"),
+    ],
+)
+async def test_supplied_workspace_does_not_bypass_the_lead_check(
+    client, login, mock_osm, source, method, path
+):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    url, headers = _select_workspace(source, 123, path)
+
+    response = await client.request(method, url, headers=headers)
+
+    assert response.status_code == 403
+    assert "lead" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_lead_may_manage_workspace_schema_with_matching_header(
+    client, login, mock_osm, method
+):
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [123]},
+            osm_workspace_roles={123: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    response = await client.request(
+        method, "/api/0.6/workspaces/123", headers={"X-Workspace": "123"}
+    )
+    assert response.status_code == 200
+
+
+async def test_contributor_may_read_bbox_with_matching_header(client, login, mock_osm):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    response = await client.get(
+        "/api/0.6/workspaces/123/bbox", headers={"X-Workspace": "123"}
+    )
+    assert response.status_code == 200
+
+
+async def test_supplied_workspace_does_not_bypass_provisioning_self_check(
+    client, login, mock_osm
+):
+    user = login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    headers = {"X-Workspace": "123"}
+
+    for path in ("/api/0.6/user/someone-else", "/api/0.6/user/someone-else/"):
+        response = await client.put(path, headers=headers)
+        assert response.status_code == 403
+        assert mock_osm.last_request is None
+
+    ok = await client.put(f"/api/0.6/user/{user.user_uuid}", headers=headers)
+    assert ok.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("PUT", "/api/0.6/user/preferences"),
+        ("PUT", "/api/0.6/user/preferences.json"),
+        ("POST", "/api/0.6/user/messages"),
+    ],
+)
+async def test_user_resources_are_not_mistaken_for_provisioning(
+    client, login, mock_osm, method, path
+):
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    response = await client.request(method, path, headers={"X-Workspace": "123"})
+    assert response.status_code == 200
+
+
 async def test_poc_may_manage_workspace_schema(client, login, mock_osm):
     # POC on the owning project group satisfies isWorkspaceLead.
     login(
@@ -679,6 +826,50 @@ async def test_unmatched_tenantless_path_still_returns_400(client, login, mock_o
     response = await client.get("/api/0.6/map")
     assert response.status_code == 400
     assert "X-Workspace" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        # Alternate spellings rails routes to workspaces#destroy, sent with no
+        # X-Workspace header. The tenantless branch must canonicalize these too,
+        # or they slip past the lead check as an unmatched "no header" 400.
+        ("DELETE", "/api/0.6/workspaces/999.json"),
+        ("DELETE", "/api/0.6/workspaces/999/"),
+        ("DELETE", "/api/0.6/workspaces/999;x=1"),
+        ("DELETE", "/api/0.6/x/%2E%2E/workspaces/999"),
+        # Rack::MethodOverride can turn a header-less POST into a DELETE.
+        ("POST", "/api/0.6/workspaces/999"),
+    ],
+)
+async def test_tenantless_schema_management_lead_check_survives_spellings(
+    client, login, mock_osm, method, path
+):
+    # A contributor (not lead) on 999, and no X-Workspace header: the lead check
+    # must still fire, on the canonical path, whatever the spelling or method.
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [999]}))
+
+    response = await client.request(method, path)
+
+    assert response.status_code == 403
+    assert "lead" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+async def test_tenantless_lead_may_manage_schema_via_post_override(
+    client, login, mock_osm
+):
+    # The symmetric half: a header-less POST (method-overridden to DELETE) by a
+    # lead is authorized and forwarded, not refused with a spurious 400.
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [999]},
+            osm_workspace_roles={999: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    response = await client.post("/api/0.6/workspaces/999")
+    assert response.status_code == 200
+    assert mock_osm.last_request is not None
 
 
 # --- Workspace id in the HTTP Basic username --------------------------------
