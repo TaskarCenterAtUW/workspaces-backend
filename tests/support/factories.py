@@ -102,8 +102,16 @@ def make_team(
     name: str = "Team Alpha",
     workspace_id: int = 1,
     users: list[User] | None = None,
+    campaign_id: UUID | None = None,
+    campaign_code: str | None = None,
 ) -> WorkspaceTeam:
-    team = WorkspaceTeam(id=id, name=name, workspace_id=workspace_id)
+    team = WorkspaceTeam(
+        id=id,
+        name=name,
+        workspace_id=workspace_id,
+        campaign_id=campaign_id,
+        campaign_code=campaign_code,
+    )
     # ``WorkspaceTeamItem.from_team`` reads ``len(team.users)``; set it
     # explicitly since the relationship isn't loaded from a real DB here.
     team.users = users or []

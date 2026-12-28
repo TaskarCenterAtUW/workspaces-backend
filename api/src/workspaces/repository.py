@@ -77,6 +77,34 @@ class WorkspaceRepository:
             raise NotFoundException(f"Workspace with id {workspace_id} not found")
         return workspace
 
+    # @test: Test that getByIdUnchecked returns the workspace whatever the caller's project groups, and raises NotFound when it doesn't exist
+    async def getByIdUnchecked(self, workspace_id: int) -> Workspace:
+        """Fetch a workspace WITHOUT checking that the caller may see it.
+
+        Only for flows authorized some other way -- the team invite, which a
+        user outside the project group opens with the team's campaign code.
+        Callers must check that authorization first and must not return the
+        workspace itself, only the fields that flow needs.
+        """
+        query = (
+            select(Workspace)
+            .where(Workspace.id == workspace_id)  # pyright: ignore[reportArgumentType]
+            .options(
+                defer(Workspace.geometry),  # pyright: ignore[reportArgumentType]
+                defer(Workspace.tdeiMetadata),  # pyright: ignore[reportArgumentType]
+                noload(
+                    Workspace.longFormQuestDef  # pyright: ignore[reportArgumentType]
+                ),
+                noload(Workspace.imageryListDef),  # pyright: ignore[reportArgumentType]
+            )
+        )
+        result = await self.session.execute(query)
+        workspace = result.scalar_one_or_none()
+
+        if not workspace:
+            raise NotFoundException(f"Workspace with id {workspace_id} not found")
+        return workspace
+
     # @test: Test that external_only limits the list to OSW workspaces with external app access (public or project group), and that without it every type and access level is returned
     async def getAll(
         self, current_user: UserInfo, external_only: bool = False

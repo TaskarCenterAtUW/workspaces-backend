@@ -74,6 +74,17 @@ class UserRepository:
         # Current user should exist--throw if it doesn't:
         return result.scalar_one()
 
+    # @test: Test that find_current_user returns the caller's users row, and None when there is none
+    async def find_current_user(self, current_user: UserInfo) -> User | None:
+        """The caller's OSM ``users`` row, or None if it hasn't been made yet."""
+        result = await self.session.exec(  # pyright: ignore[reportCallIssue]
+            select(User).where(
+                User.auth_uid
+                == str(current_user.user_uuid)  # pyright: ignore[reportArgumentType]
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def assign_member_role(
         self,
         workspace_id: int,
