@@ -1,11 +1,13 @@
 import asyncio
 import os
+import posixpath
 import re
 import sys
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import NamedTuple
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -260,6 +262,9 @@ def get_workspace_repository(
 #       and any request that matches none of them and has no X-Workspace header returns a 400 Bad Request error
 # @test: PUT/DELETE /api/0.6/workspaces/{id} requires isWorkspaceLead on that id, returning 403 otherwise (it creates/drops the OSM schema)
 # @test: PUT /api/0.6/user/{auth_uid} is allowed only when auth_uid is the caller's own JWT sub, returning 403 otherwise
+# @test: Those two rules also apply when a workspace is supplied (header, path prefix, or Basic username), to every spelling of the path rails accepts, and to a POST that rails could treat as another method
+# @test: PUT /api/0.6/user/preferences and POST /api/0.6/user/messages are not user provisioning, and need only contributor access
+# @test: A supplied workspace that differs from the id in /api/0.6/workspaces/{id}... returns a 400 Bad Request error
 # @test: Only the methods defined in the @app.api_route decorator are allowed to be proxied to the OSM service, and any other methods return a 405 Method Not Allowed error
 # @test: Any request with an X-Workspace header that does not match the user's accessible workspaces returns a 403 Forbidden error
 # @test: A request that validate_token answered from a stale user-info entry, and that would be refused (403), is re-checked on freshly fetched permissions and proxied if they allow it; a refusal on fresh permissions stands, and a refusal on a fresh entry or a 400 is not re-fetched
@@ -454,6 +459,28 @@ TENANTLESS_ENDPOINTS: list[TenantlessEndpoint] = [
     ),
 ]
 
+# Anything under one workspace's own OSM resource, e.g. its `/bbox`. Rails takes
+# the workspace from this path and ignores `X-Workspace`.
+_WORKSPACE_RESOURCE_RE = re.compile(r"^/api/0\.6/workspaces/(\d+)(?:/.*)?$")
+
+
+def _canonical_path(path: str) -> str:
+    """Reduce a proxied path to the form rails would route it as.
+
+    For authorization only; the path sent upstream is unchanged. lighttpd and
+    rails between them decode escapes, resolve dot segments, collapse and trim
+    slashes, and accept a `.format` suffix, so `/workspaces/1/`,
+    `/workspaces/1.json` and `/workspaces/%31` all reach `/workspaces/1`. A rule
+    matched against the literal path could be avoided with any of them.
+    """
+    while (decoded := unquote(path)) != path:
+        path = decoded
+
+    path = posixpath.normpath("/" + path.strip().lstrip("/"))
+
+    return re.sub(r"\.[^/.]+$", "", path)
+
+
 # Changeset create path — buffered for potential tag injection
 _CHANGESET_CREATE_RE = re.compile(r"^/api/0\.6/changeset/create$")
 
@@ -556,15 +583,41 @@ def _authorize_proxied(
 ) -> None:
     """Raise unless `user` may make this proxied request.
 
-    With a workspace, contributor access to it. Without one, the path must be
-    a TENANTLESS_ENDPOINTS entry (400 otherwise), checked by its own rule.
+    With a workspace, contributor access to it, and any rule the path carries
+    as well: naming a workspace must never relax the check on the id in the
+    path. Without one, the path must be a TENANTLESS_ENDPOINTS entry (400
+    otherwise), checked by its own rule.
     """
     if workspace_id is not None:
+        canonical_path = _canonical_path(proxied_path)
+
+        resource_match = _WORKSPACE_RESOURCE_RE.fullmatch(canonical_path)
+        if resource_match is not None and int(resource_match.group(1)) != workspace_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Workspace mismatch: the path addresses workspace "
+                    f"{resource_match.group(1)}, but the request selects "
+                    f"workspace {workspace_id}"
+                ),
+            )
+
         if not user.isWorkspaceContributor(workspace_id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have access to this workspace",
             )
+
+        for endpoint in TENANTLESS_ENDPOINTS:
+            # Rack::MethodOverride lets a POST stand in for any other method.
+            if method not in endpoint.methods and method != "POST":
+                continue
+            path_match = endpoint.pattern.fullmatch(canonical_path)
+            if path_match is not None and not endpoint.authorize(user, path_match):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=endpoint.denial,
+                )
         return
 
     # No tenant header. The path may still be a tenantless endpoint -- but
