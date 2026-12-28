@@ -754,6 +754,46 @@ async def test_contributor_may_read_bbox_with_matching_header(client, login, moc
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize(
+    "sent, forwarded",
+    [
+        # Matrix param, dot segment and duplicate slash are resolved away before
+        # proxying -- the same normalization the authorization check saw, so the
+        # bytes rails routes cannot differ from the bytes that were authorized.
+        ("/api/0.6/workspaces/123;x=1", "/api/0.6/workspaces/123"),
+        ("/api/0.6/x/%2E%2E/workspaces/123", "/api/0.6/workspaces/123"),
+        ("/api/0.6/workspaces//123", "/api/0.6/workspaces/123"),
+    ],
+)
+async def test_authorized_request_is_proxied_on_the_normalized_path(
+    client, login, mock_osm, sent, forwarded
+):
+    # Lead on 123, so the request is authorized and actually reaches upstream;
+    # the assertion is on the path that got there.
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [123]},
+            osm_workspace_roles={123: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    response = await client.delete(sent, headers={"X-Workspace": "123"})
+    assert response.status_code == 200
+    assert mock_osm.last_request is not None
+    assert mock_osm.last_request.url.path == forwarded
+
+
+async def test_format_suffix_is_preserved_upstream(client, login, mock_osm):
+    # Unlike the normalizations above, a `.format` suffix selects the response
+    # representation, so it must survive to rails untouched.
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [123]}))
+    response = await client.get(
+        "/api/0.6/workspaces/123/bbox.json", headers={"X-Workspace": "123"}
+    )
+    assert response.status_code == 200
+    assert mock_osm.last_request is not None
+    assert mock_osm.last_request.url.path == "/api/0.6/workspaces/123/bbox.json"
+
+
 async def test_supplied_workspace_does_not_bypass_provisioning_self_check(
     client, login, mock_osm
 ):

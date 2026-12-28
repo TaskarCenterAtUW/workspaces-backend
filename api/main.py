@@ -265,6 +265,7 @@ def get_workspace_repository(
 # @test: Those two rules also apply when a workspace is supplied (header, path prefix, or Basic username), to every spelling of the path rails accepts, and to a POST that rails could treat as another method
 # @test: PUT /api/0.6/user/preferences and POST /api/0.6/user/messages are not user provisioning, and need only contributor access
 # @test: A supplied workspace that differs from the id in /api/0.6/workspaces/{id}... returns a 400 Bad Request error
+# @test: An authorized request is proxied on the normalized path (escapes, matrix params, dot segments and duplicate slashes resolved), so upstream routes the same path that was authorized; only the `.format` suffix is preserved
 # @test: Only the methods defined in the @app.api_route decorator are allowed to be proxied to the OSM service, and any other methods return a 405 Method Not Allowed error
 # @test: Any request with an X-Workspace header that does not match the user's accessible workspaces returns a 403 Forbidden error
 # @test: A request that validate_token answered from a stale user-info entry, and that would be refused (403), is re-checked on freshly fetched permissions and proxied if they allow it; a refusal on fresh permissions stands, and a refusal on a fresh entry or a 400 is not re-fetched
@@ -471,24 +472,37 @@ _WORKSPACE_RESOURCE_RE = re.compile(r"^/api/0\.6/workspaces/(\d+)(?:/.*)?$")
 _MATRIX_PARAM_RE = re.compile(r";[^/]*")
 
 
-def _canonical_path(path: str) -> str:
-    """Reduce a proxied path to the form rails would route it as.
+def _normalize_path(path: str) -> str:
+    """Reduce a proxied path to the single form rails routes it as.
 
-    For authorization only; the path sent upstream is unchanged. lighttpd and
-    rails between them decode escapes, discard matrix (`;`) params, resolve dot
-    segments, collapse and trim slashes, and accept a `.format` suffix, so
-    `/workspaces/1/`, `/workspaces/1.json`, `/workspaces/1;x=2` and
-    `/workspaces/%31` all reach `/workspaces/1`. A rule matched against the
-    literal path could be avoided with any of them.
+    lighttpd and rails between them decode escapes, discard matrix (`;`) params,
+    resolve dot segments, and collapse and trim slashes, so `/workspaces/1/`,
+    `/workspaces/1;x=2`, `/workspaces//1` and `/workspaces/%31` all reach
+    `/workspaces/1`.
+
+    This is applied to BOTH the path authorized (via `_canonical_path`) and the
+    path proxied upstream (`catch_all`), so the two cannot diverge: anything an
+    attacker could hide from the authorization check -- by encoding a separator,
+    smuggling a matrix param, or walking a dot segment -- is already resolved in
+    the bytes rails receives. The `.format` suffix is the one thing NOT stripped
+    here: it changes the response representation, not which resource id the path
+    addresses, so it is kept upstream and removed only for route matching.
     """
     while (decoded := unquote(path)) != path:
         path = decoded
 
     path = _MATRIX_PARAM_RE.sub("", path)
 
-    path = posixpath.normpath("/" + path.strip().lstrip("/"))
+    return posixpath.normpath("/" + path.strip().lstrip("/"))
 
-    return re.sub(r"\.[^/.]+$", "", path)
+
+def _canonical_path(path: str) -> str:
+    """`_normalize_path` with the `.format` suffix removed, for route matching.
+
+    The suffix is dropped only here because a rule like `/workspaces/(\\d+)$`
+    must match `/workspaces/1.json`; the id it captures is unchanged.
+    """
+    return re.sub(r"\.[^/.]+$", "", _normalize_path(path))
 
 
 # Changeset create path — buffered for potential tag injection
@@ -767,7 +781,14 @@ async def catch_all(
         )
         _authorize_proxied(current_user, workspace_id, request.method, proxied_path)
 
-    url = httpx.URL(path=proxied_path.strip(), query=request.url.query.encode("utf-8"))
+    # Forward the normalized path, not the raw one, so the bytes rails routes
+    # are the same bytes `_authorize_proxied` just checked. The `.format` suffix
+    # is preserved (it selects the response representation); everything else --
+    # escapes, matrix params, dot segments, duplicate slashes -- is resolved the
+    # one way, closing any gap between what was authorized and what is executed.
+    url = httpx.URL(
+        path=_normalize_path(proxied_path), query=request.url.query.encode("utf-8")
+    )
 
     client = _require_osm_client()
     client_host = request.client.host if request.client else "unknown"
