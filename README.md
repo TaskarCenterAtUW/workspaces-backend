@@ -247,7 +247,9 @@ following contract. `CLAUDE.md` has the full rationale.
    during sign-in (`PUT /api/0.6/user/{uid}`). These are **not** unauthorized —
    each authorizes against the id in the path instead (lead on the workspace;
    self for user provisioning), because rails has authorization explicitly
-   disabled on both targets.
+   disabled on both targets. Those rules still apply when a workspace is
+   supplied, and a supplied workspace that differs from the id in
+   `/api/0.6/workspaces/{id}...` is refused with a 400.
 
 4. **Set the proxy headers.** The proxy rewrites `Host` to the OSM host and sets
    `X-Real-IP` / `X-Forwarded-For` / `-Host` / `-Proto`, while stripping
