@@ -260,7 +260,7 @@ def get_workspace_repository(
 # @test: Any request to the OSM service that returns a 4xx or 5xx status code is logged to Sentry with the correct message and the correct status code is returned to the client
 # @test: Any request that matches a TENANTLESS_ENDPOINTS pattern/method proceeds without an X-Workspace header *only* if its authorize rule passes,
 #       and any request that matches none of them and has no X-Workspace header returns a 400 Bad Request error
-# @test: PUT/DELETE /api/0.6/workspaces/{id} requires isWorkspaceLead on that id, returning 403 otherwise (it creates/drops the OSM schema)
+# @test: PUT/DELETE /api/0.6/workspaces/{id} requires isWorkspaceLead on that id, returning 403 otherwise (it creates/drops the OSM schema), including with no X-Workspace header under every spelling rails accepts and a method-overriding POST
 # @test: PUT /api/0.6/user/{auth_uid} is allowed only when auth_uid is the caller's own JWT sub, returning 403 otherwise
 # @test: Those two rules also apply when a workspace is supplied (header, path prefix, or Basic username), to every spelling of the path rails accepts, and to a POST that rails could treat as another method
 # @test: PUT /api/0.6/user/preferences and POST /api/0.6/user/messages are not user provisioning, and need only contributor access
@@ -464,17 +464,27 @@ TENANTLESS_ENDPOINTS: list[TenantlessEndpoint] = [
 _WORKSPACE_RESOURCE_RE = re.compile(r"^/api/0\.6/workspaces/(\d+)(?:/.*)?$")
 
 
+# Matrix (`;`) parameters on a path segment, e.g. `/workspaces/5;foo=bar`. Rack
+# discards them before routing, so `/workspaces/5;x=1` reaches `workspaces#destroy`
+# with id `5`. A rule matched against the literal path would miss that and skip
+# the lead check, so they are stripped before matching too.
+_MATRIX_PARAM_RE = re.compile(r";[^/]*")
+
+
 def _canonical_path(path: str) -> str:
     """Reduce a proxied path to the form rails would route it as.
 
     For authorization only; the path sent upstream is unchanged. lighttpd and
-    rails between them decode escapes, resolve dot segments, collapse and trim
-    slashes, and accept a `.format` suffix, so `/workspaces/1/`,
-    `/workspaces/1.json` and `/workspaces/%31` all reach `/workspaces/1`. A rule
-    matched against the literal path could be avoided with any of them.
+    rails between them decode escapes, discard matrix (`;`) params, resolve dot
+    segments, collapse and trim slashes, and accept a `.format` suffix, so
+    `/workspaces/1/`, `/workspaces/1.json`, `/workspaces/1;x=2` and
+    `/workspaces/%31` all reach `/workspaces/1`. A rule matched against the
+    literal path could be avoided with any of them.
     """
     while (decoded := unquote(path)) != path:
         path = decoded
+
+    path = _MATRIX_PARAM_RE.sub("", path)
 
     path = posixpath.normpath("/" + path.strip().lstrip("/"))
 
@@ -587,10 +597,20 @@ def _authorize_proxied(
     as well: naming a workspace must never relax the check on the id in the
     path. Without one, the path must be a TENANTLESS_ENDPOINTS entry (400
     otherwise), checked by its own rule.
-    """
-    if workspace_id is not None:
-        canonical_path = _canonical_path(proxied_path)
 
+    Both branches match against the same canonical path, and treat a POST as
+    able to stand in for any method (Rack::MethodOverride), so neither the
+    presence of a workspace nor an alternate spelling or method can steer a
+    request past a path rule.
+    """
+    canonical_path = _canonical_path(proxied_path)
+
+    def applies(endpoint: "TenantlessEndpoint") -> bool:
+        # Rack::MethodOverride lets a POST stand in for any other method, so a
+        # POST must be tested against PUT/DELETE rules as well as its own.
+        return method in endpoint.methods or method == "POST"
+
+    if workspace_id is not None:
         resource_match = _WORKSPACE_RESOURCE_RE.fullmatch(canonical_path)
         if resource_match is not None and int(resource_match.group(1)) != workspace_id:
             raise HTTPException(
@@ -609,8 +629,7 @@ def _authorize_proxied(
             )
 
         for endpoint in TENANTLESS_ENDPOINTS:
-            # Rack::MethodOverride lets a POST stand in for any other method.
-            if method not in endpoint.methods and method != "POST":
+            if not applies(endpoint):
                 continue
             path_match = endpoint.pattern.fullmatch(canonical_path)
             if path_match is not None and not endpoint.authorize(user, path_match):
@@ -625,9 +644,9 @@ def _authorize_proxied(
     # check entirely.
     matched: tuple[TenantlessEndpoint, re.Match[str]] | None = None
     for endpoint in TENANTLESS_ENDPOINTS:
-        if method not in endpoint.methods:
+        if not applies(endpoint):
             continue
-        path_match = endpoint.pattern.fullmatch(proxied_path)
+        path_match = endpoint.pattern.fullmatch(canonical_path)
         if path_match is not None:
             matched = (endpoint, path_match)
             break
