@@ -656,6 +656,8 @@ def _select_workspace(source: str, workspace_id: int, path: str):
         ("DELETE", "/api/0.6/workspaces/999/"),
         ("GET", "/api/0.6/workspaces/999/bbox"),
         ("GET", "/api/0.6/workspaces/999/bbox.json"),
+        # A matrix (`;`) param must not hide the real id from the match.
+        ("DELETE", "/api/0.6/workspaces/999;x=1"),
     ],
 )
 async def test_supplied_workspace_must_match_the_id_in_the_path(
@@ -707,6 +709,10 @@ async def test_basic_username_workspace_must_match_the_id_in_the_path(
         ("DELETE", "/api/0.6/workspaces/%253123"),
         ("DELETE", "/api/0.6/workspaces//123"),
         ("DELETE", "/api/0.6/x/%2E%2E/workspaces/123"),
+        # Rack discards matrix (`;`) params before routing, so these reach
+        # `workspaces#destroy` with id 123 too.
+        ("DELETE", "/api/0.6/workspaces/123;foo=bar"),
+        ("DELETE", "/api/0.6/workspaces/123;foo=bar.json"),
         # Rack::MethodOverride can turn this into a DELETE.
         ("POST", "/api/0.6/workspaces/123"),
     ],
@@ -820,6 +826,50 @@ async def test_unmatched_tenantless_path_still_returns_400(client, login, mock_o
     response = await client.get("/api/0.6/map")
     assert response.status_code == 400
     assert "X-Workspace" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        # Alternate spellings rails routes to workspaces#destroy, sent with no
+        # X-Workspace header. The tenantless branch must canonicalize these too,
+        # or they slip past the lead check as an unmatched "no header" 400.
+        ("DELETE", "/api/0.6/workspaces/999.json"),
+        ("DELETE", "/api/0.6/workspaces/999/"),
+        ("DELETE", "/api/0.6/workspaces/999;x=1"),
+        ("DELETE", "/api/0.6/x/%2E%2E/workspaces/999"),
+        # Rack::MethodOverride can turn a header-less POST into a DELETE.
+        ("POST", "/api/0.6/workspaces/999"),
+    ],
+)
+async def test_tenantless_schema_management_lead_check_survives_spellings(
+    client, login, mock_osm, method, path
+):
+    # A contributor (not lead) on 999, and no X-Workspace header: the lead check
+    # must still fire, on the canonical path, whatever the spelling or method.
+    login(factories.make_user_info(accessible_workspace_ids={"pg": [999]}))
+
+    response = await client.request(method, path)
+
+    assert response.status_code == 403
+    assert "lead" in response.json()["detail"].lower()
+    assert mock_osm.last_request is None
+
+
+async def test_tenantless_lead_may_manage_schema_via_post_override(
+    client, login, mock_osm
+):
+    # The symmetric half: a header-less POST (method-overridden to DELETE) by a
+    # lead is authorized and forwarded, not refused with a spurious 400.
+    login(
+        factories.make_user_info(
+            accessible_workspace_ids={"pg": [999]},
+            osm_workspace_roles={999: [WorkspaceUserRoleType.LEAD]},
+        )
+    )
+    response = await client.post("/api/0.6/workspaces/999")
+    assert response.status_code == 200
+    assert mock_osm.last_request is not None
 
 
 # --- Workspace id in the HTTP Basic username --------------------------------
